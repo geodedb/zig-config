@@ -1,24 +1,24 @@
 .{
     .name = .config,
-    .version = "0.1.19",
+    .version = "0.1.20",
     .fingerprint = 0xd48a2f7c9aee224e,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .yaml = .{
-            .url = "git+https://gitlab.com/devnw/zig/yaml.git?ref=v0.1.11#080ce41549f85714e50c297676dcd5bdb276c188",
-            .hash = "yaml-0.1.11-lcW-hJ8sCABoerFNWFrCnSXOfs4QuKgOmp064Qu7yfsv",
+            .url = "git+https://gitlab.devnw.com/zig/yaml.git?ref=v0.1.12#2b4cf7551e091c6195fc7e4b5f2564c6c81916d4",
+            .hash = "yaml-0.1.12-lcW-hJ8sCACpj28SI-kR0PhO1ylwE9XSmLy8u-HDDNhO",
         },
         .toml = .{
-            .url = "git+https://gitlab.com/devnw/zig/toml.git?ref=v0.1.16#204bdeec0e88caaeb23876ab9746b31a6f633711",
-            .hash = "toml-0.1.16-MHnShwN5GQBYxI1w_gSsmUnNFOSD01kD32H2auSV9yM0",
+            .url = "git+https://gitlab.devnw.com/zig/toml.git?ref=v0.1.17#a5b962fcc1caf0ec424ebc3d0553a73955f819a7",
+            .hash = "toml-0.1.17-MHnSh195GQD7MXSKK6CqhcHyWe_kCAiFWg9lMJtOU7cl",
         },
         .json = .{
-            .url = "git+https://gitlab.com/devnw/zig/json.git?ref=v0.1.21#a73791a1fe2365949db02ba7eb5a4fb91fdd7f69",
-            .hash = "json-0.1.21-tOue4YaW6ACrNXeY2rLSDiON1ZH5jRpB_riq5dqzbKyP",
+            .url = "git+https://gitlab.devnw.com/zig/json.git?ref=v0.1.23#7151bc2cc2b58a9e509da26070c1899b0b496496",
+            .hash = "json-0.1.23-tOue4V7G6ADvLFg-QUS4TpKTBA-m95OU0sjlWQN26635",
         },
         .thread_pool = .{
-            .url = "git+https://gitlab.com/devnw/zig/thread-pool.git?ref=v0.2.11#666b7ac0cc8b92d5773df5e79ea4fd421bd77e99",
-            .hash = "thread_pool-0.2.11-11B1Bk2GegC5mn18xNrkmF0lMrgrWqijO7PXmftrkuSe",
+            .url = "git+https://gitlab.devnw.com/zig/thread-pool.git?ref=v0.2.12#b748ea2d92f93a5a6d3d06a09ab68d826843dc4c",
+            .hash = "thread_pool-0.2.12-11B1BhuZegCe49NH3tHneX-Q3yo4aXD4jaUJi5c654Jt",
         },
     },
     .paths = .{
