@@ -255,6 +255,7 @@ pub const Watcher = struct {
         }
 
         self.running.store(true, .release);
+        errdefer self.running.store(false, .release);
         self.thread = try Thread.spawn(.{}, watchLoop, .{self});
     }
 
@@ -489,6 +490,23 @@ test "Watcher double start error" {
     defer watcher.stop();
 
     try std.testing.expectError(WatchError.WatcherAlreadyRunning, watcher.start());
+}
+
+test "Watcher can start again after the thread failed to spawn" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var watcher = Watcher.init(std.testing.allocator, .{ .poll_interval_ms = 1 });
+    defer watcher.deinit();
+
+    // No further threads for this user: spawning fails (except for root).
+    const old_limit = try posix.getrlimit(.NPROC);
+    try posix.setrlimit(.NPROC, .{ .cur = 0, .max = old_limit.max });
+    const first = watcher.start();
+    try posix.setrlimit(.NPROC, old_limit);
+    if (first) |_| return error.SkipZigTest else |_| {}
+
+    try std.testing.expect(!watcher.isRunning());
+    try watcher.start();
+    try std.testing.expect(watcher.isRunning());
 }
 
 test "Watcher stop when not running" {
