@@ -836,18 +836,16 @@ pub const Etcd = struct {
             RemoteError.OutOfMemory => return RemoteError.OutOfMemory,
             else => return RemoteError.InvalidConfiguration,
         };
+        errdefer if (auth_header) |h| {
+            secret.secureZero(h);
+            allocator.free(h);
+        };
 
         // PERF-37: Parse endpoint URIs once at init time instead of per request
         const cached_uris = allocator.alloc(std.Uri, options.endpoints.len) catch return RemoteError.OutOfMemory;
+        errdefer allocator.free(cached_uris);
         for (options.endpoints, 0..) |endpoint, i| {
-            cached_uris[i] = Uri.parse(endpoint) catch {
-                allocator.free(cached_uris);
-                if (auth_header) |h| {
-                    secret.secureZero(h);
-                    allocator.free(h);
-                }
-                return RemoteError.InvalidUrl;
-            };
+            cached_uris[i] = Uri.parse(endpoint) catch return RemoteError.InvalidUrl;
         }
 
         return .{
@@ -879,6 +877,8 @@ pub const Etcd = struct {
     }
 
     /// Get a value by key from etcd
+    /// The value belongs to the client: do not free it. It is valid until
+    /// `resetArena` or `deinit`.
     /// Security: Validates key to prevent path injection (CWE-74, #73, GAP-0014)
     pub fn get(self: *Etcd, key: []const u8) RemoteError!?[]const u8 {
         // Security: Validate key to prevent path injection (CWE-74, #73, GAP-0014)
@@ -996,6 +996,8 @@ pub const Etcd = struct {
     }
 
     /// Get all keys with a prefix
+    /// The caller owns the map and must `deinit` it. Its keys and values
+    /// belong to the client and are valid until `resetArena` or `deinit`.
     /// Security: Validates prefix to prevent path injection (CWE-74, #73, GAP-0014)
     pub fn getPrefix(self: *Etcd, prefix: []const u8) RemoteError!std.StringHashMap([]const u8) {
         // Security: Validate prefix to prevent path injection (CWE-74, #73, GAP-0014)
@@ -1107,9 +1109,7 @@ pub const Etcd = struct {
         // A 401/403/500 response must not be silently parsed as if 200 OK.
         const status_int = @intFromEnum(result.status);
         if (status_int >= 400) {
-            // INFO-3 audit: general HTTP response body (error response, not credentials)
-            secret.secureZero(result.body);
-            self.allocator.free(result.body);
+            // The errdefer above zeroes and frees the body.
             if (status_int == 401 or status_int == 403) {
                 return error.Unauthorized;
             }
@@ -1266,6 +1266,8 @@ pub const Consul = struct {
     }
 
     /// Get a value by key from Consul KV store
+    /// The value belongs to the client: do not free it. It is valid until
+    /// `resetArena` or `deinit`.
     /// Security: Validates key to prevent path injection (CWE-74, #73)
     pub fn get(self: *Consul, key: []const u8) RemoteError!?[]const u8 {
         // Security: Validate key to prevent path injection (CWE-74, #73)
@@ -1313,7 +1315,12 @@ pub const Consul = struct {
         uri.path = .{ .raw = cp.path };
         uri.query = null;
 
-        _ = self.makePutRequest(uri, value) catch return RemoteError.RequestFailed;
+        const response = self.makePutRequest(uri, value) catch return RemoteError.RequestFailed;
+        // ADV-03: Zero response before freeing -- may contain secrets (CWE-226)
+        defer {
+            secret.secureZero(response);
+            self.allocator.free(response);
+        }
     }
 
     /// Delete a key from Consul KV store
@@ -1332,10 +1339,17 @@ pub const Consul = struct {
         uri.path = .{ .raw = cp.path };
         uri.query = null;
 
-        _ = self.makeDeleteRequest(uri) catch return RemoteError.RequestFailed;
+        const response = self.makeDeleteRequest(uri) catch return RemoteError.RequestFailed;
+        // ADV-03: Zero response before freeing -- may contain secrets (CWE-226)
+        defer {
+            secret.secureZero(response);
+            self.allocator.free(response);
+        }
     }
 
     /// Get all keys with a prefix
+    /// The caller owns the map and must `deinit` it. Its keys and values
+    /// belong to the client and are valid until `resetArena` or `deinit`.
     /// Security: Validates prefix to prevent path injection (CWE-74, #73)
     pub fn getPrefix(self: *Consul, prefix: []const u8) RemoteError!std.StringHashMap([]const u8) {
         // Security: Validate prefix to prevent path injection (CWE-74, #73)
@@ -1362,6 +1376,9 @@ pub const Consul = struct {
     }
 
     /// List all keys with a prefix (keys only, no values)
+    /// The caller owns the returned slice and frees it with the client's
+    /// allocator. The key strings belong to the client: do not free them.
+    /// They are valid until `resetArena` or `deinit`.
     /// Security: Validates prefix to prevent path injection (CWE-74, #73)
     pub fn listKeys(self: *Consul, prefix: []const u8) RemoteError![]const []const u8 {
         // Security: Validate prefix to prevent path injection (CWE-74, #73)
@@ -1439,9 +1456,7 @@ pub const Consul = struct {
         }
 
         if (result.status == .not_found) {
-            // INFO-3 audit: general HTTP response body (404 response, not credentials)
-            secret.secureZero(result.body);
-            self.allocator.free(result.body);
+            // The errdefer above zeroes and frees the body.
             return error.NotFound;
         }
 
@@ -1449,9 +1464,7 @@ pub const Consul = struct {
         // A 401/403/500 response must not be silently parsed as if 200 OK.
         const status_int = @intFromEnum(result.status);
         if (status_int >= 400) {
-            // INFO-3 audit: general HTTP response body (error response, not credentials)
-            secret.secureZero(result.body);
-            self.allocator.free(result.body);
+            // The errdefer above zeroes and frees the body.
             if (status_int == 401 or status_int == 403) {
                 return error.Unauthorized;
             }
@@ -1516,13 +1529,15 @@ pub const Consul = struct {
     /// Parse a Consul keys list response using std.json (NEW-07, GAP-0038).
     /// Consul returns: ["key1","key2",...]
     fn parseKeysList(self: *Consul, response: []const u8) RemoteError![]const []const u8 {
+        // The caller releases `response`, so the strings must be copied into
+        // the arena even when they contain no escapes.
         const keys_parsed = std.json.parseFromSliceLeaky([]const []const u8, self.arena.allocator(), response, .{
             .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
         }) catch return RemoteError.InvalidResponse;
 
-        // T-03: parseFromSliceLeaky already allocated strings into the arena,
-        // so no redundant dupe needed. Just copy the slice pointers into a
-        // caller-owned array.
+        // T-03: The strings are in the arena, so no redundant dupe needed.
+        // Just copy the slice pointers into a caller-owned array.
         var keys: std.ArrayListUnmanaged([]const u8) = .empty;
         errdefer keys.deinit(self.allocator);
         // INFO-5: Pre-allocate capacity since parsed key count is known
@@ -1569,4 +1584,5 @@ pub const RemoteProvider = union(enum) {
 
 test {
     _ = @import("remote_test.zig");
+    _ = @import("remote_http_test.zig");
 }
