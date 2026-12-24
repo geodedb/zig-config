@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `watch.watchFile` returns `*Watcher` instead of `Watcher`; `deinit` frees it (SONNY-8461).
+
+### Fixed
+
+- Ownership of response bodies, listed keys, temp files and watchers on all paths (SONNY-8461).
+
 ## [0.1.20] - 2026-12-21
 
 ### Changed

@@ -163,6 +163,8 @@ pub const Watcher = struct {
     thread: ?Thread,
     /// Arena for path storage
     arena: std.heap.ArenaAllocator,
+    /// Set by `watchFile`: `deinit` also frees the watcher itself.
+    heap_allocated: bool = false,
 
     pub fn init(allocator: Allocator, options: WatchOptions) Watcher {
         return .{
@@ -180,6 +182,7 @@ pub const Watcher = struct {
         self.stop();
         self.watches.deinit(self.allocator);
         self.arena.deinit();
+        if (self.heap_allocated) self.allocator.destroy(self);
     }
 
     /// Add a file to watch
@@ -245,6 +248,7 @@ pub const Watcher = struct {
     }
 
     /// Start watching (spawns background thread)
+    /// The thread uses `self`: do not move or copy the watcher until `stop`.
     pub fn start(self: *Watcher) !void {
         if (self.running.load(.acquire)) {
             return WatchError.WatcherAlreadyRunning;
@@ -410,13 +414,18 @@ pub fn ConfigReloader(comptime T: type) type {
 }
 
 /// Watch a single file and call callback on changes (convenience function)
+///
+/// The poll thread keeps a pointer to the watcher, so the watcher lives on
+/// the heap. `deinit` stops the thread and frees the watcher.
 pub fn watchFile(
     allocator: Allocator,
     path: []const u8,
     callback: ChangeCallback,
     options: WatchOptions,
-) !Watcher {
-    var watcher = Watcher.init(allocator, options);
+) !*Watcher {
+    const watcher = try allocator.create(Watcher);
+    watcher.* = Watcher.init(allocator, options);
+    watcher.heap_allocated = true;
     errdefer watcher.deinit();
 
     try watcher.addPath(path, callback);
@@ -488,6 +497,34 @@ test "Watcher stop when not running" {
 
     // Should not panic or error
     watcher.stop();
+}
+
+test "watchFile reports changes after it returned" {
+    const tst_io = std.Io.Threaded.global_single_threaded.io();
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(tst_io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/watched.json", .{dir_path});
+    defer std.testing.allocator.free(path);
+
+    const Seen = struct {
+        var created: std.atomic.Value(bool) = .init(false);
+        fn cb(_: []const u8, event: ChangeEvent, _: ?*anyopaque) void {
+            if (event == .created) created.store(true, .release);
+        }
+    };
+
+    var watcher = try watchFile(std.testing.allocator, path, Seen.cb, .{ .poll_interval_ms = 1 });
+    defer watcher.deinit();
+
+    const file = try tmp_dir.dir.createFile(tst_io, "watched.json", .{});
+    file.close(tst_io);
+    var waited_ms: usize = 0;
+    while (!Seen.created.load(.acquire) and waited_ms < 30_000) : (waited_ms += 1) {
+        nanosleep(std.time.ns_per_ms);
+    }
+    try std.testing.expect(Seen.created.load(.acquire));
 }
 
 test "getFileStat returns null for nonexistent" {
