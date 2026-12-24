@@ -557,10 +557,12 @@ pub fn safeWriteToFile(comptime T: type, value: T, path: []const u8, allocator: 
     errdefer std.Io.Dir.cwd().deleteFile(sio, temp_path) catch {};
     // P3-R5: Ensure the temp file handle is closed on write/sync failure
     // so the fd is not leaked before the errdefer cleanup deletes the file.
-    errdefer temp_file.close(sio);
+    {
+        errdefer temp_file.close(sio);
 
-    try temp_file.writeStreamingAll(sio, content);
-    try temp_file.sync(sio); // Ensure data is flushed to disk
+        try temp_file.writeStreamingAll(sio, content);
+        try temp_file.sync(sio); // Ensure data is flushed to disk
+    }
     temp_file.close(sio);
 
     // Atomically rename temp file to target path
@@ -749,6 +751,30 @@ test "safeWriteToFile atomic write" {
 
     // Clean up
     std.Io.Dir.cwd().deleteFile(tst_io, test_path) catch {};
+}
+
+test "safeWriteToFile cleans up once when the rename fails" {
+    const Config = struct { value: []const u8 = "x" };
+    const tst_io = std.Io.Threaded.global_single_threaded.io();
+    var tmp_dir = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp_dir.cleanup();
+
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(tst_io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+    const target = try std.fmt.allocPrint(std.testing.allocator, "{s}/taken", .{dir_path});
+    defer std.testing.allocator.free(target);
+
+    // A directory at the target path makes the final rename fail.
+    try tmp_dir.dir.createDir(tst_io, "taken", .default_dir);
+    try std.testing.expectError(
+        error.IsDir,
+        safeWriteToFile(Config, .{}, target, std.testing.allocator, .{ .format = .json }),
+    );
+
+    // Only the directory is left: the temp file was removed.
+    var entries = tmp_dir.dir.iterate();
+    try std.testing.expectEqualStrings("taken", (try entries.next(tst_io)).?.name);
+    try std.testing.expectEqual(null, try entries.next(tst_io));
 }
 
 test "Q-NEW-05: safeWriteToFile does not leak temp_path on create error" {
