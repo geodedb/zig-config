@@ -68,7 +68,7 @@ pub const ini = @import("ini.zig");
 pub const properties = @import("properties.zig");
 pub const watch = @import("watch.zig");
 pub const remote = @import("remote.zig");
-pub const validation = @import("validation.zig");
+pub const validation = @import("validation");
 // GAP-NEW-01: Non-breaking alias so the documented `config.validate.*` API
 // (README.md, docs/API.md) compiles. `validation` remains the canonical name.
 pub const validate = validation;

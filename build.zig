@@ -51,13 +51,22 @@ pub fn build(b: *std.Build) void {
         break :blk json_dep.module("json");
     } else null;
 
+    // Validation module: used by both the config and the parallel module
+    const validation_mod = b.createModule(.{
+        .root_source_file = b.path("src/validation.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Parallel module
     const parallel_mod: ?*std.Build.Module = if (enable_tp) blk: {
         break :blk b.addModule("parallel", .{
             .root_source_file = b.path("src/parallel.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{},
+            .imports = &.{
+                .{ .name = "validation", .module = validation_mod },
+            },
         });
     } else null;
     if (parallel_mod) |pm| {
@@ -71,6 +80,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     config_mod.addOptions("build_options", config_options);
+    config_mod.addImport("validation", validation_mod);
     if (yaml_mod) |m| config_mod.addImport("yaml", m);
     if (toml_mod) |m| config_mod.addImport("toml", m);
     if (json_mod) |m| config_mod.addImport("json", m);
@@ -87,6 +97,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     lib.root_module.addOptions("build_options", config_options);
+    lib.root_module.addImport("validation", validation_mod);
     if (yaml_mod) |m| lib.root_module.addImport("yaml", m);
     if (toml_mod) |m| lib.root_module.addImport("toml", m);
     if (json_mod) |m| lib.root_module.addImport("json", m);
@@ -100,6 +111,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     unit_tests_mod.addOptions("build_options", config_options);
+    unit_tests_mod.addImport("validation", validation_mod);
     if (yaml_mod) |m| unit_tests_mod.addImport("yaml", m);
     if (toml_mod) |m| unit_tests_mod.addImport("toml", m);
     if (json_mod) |m| unit_tests_mod.addImport("json", m);
@@ -117,6 +129,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     integration_tests_mod.addOptions("build_options", config_options);
+    integration_tests_mod.addImport("validation", validation_mod);
     if (yaml_mod) |m| integration_tests_mod.addImport("yaml", m);
     if (toml_mod) |m| integration_tests_mod.addImport("toml", m);
     if (json_mod) |m| integration_tests_mod.addImport("json", m);
@@ -131,9 +144,22 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_integration_tests.step);
 
+    // Validation module tests
+    const run_validation_tests = b.addRunArtifact(b.addTest(.{ .root_module = validation_mod }));
+    test_step.dependOn(&run_validation_tests.step);
+
+    // Parallel module tests
+    const test_parallel_step = b.step("test-parallel", "Run parallel operations tests");
+    if (parallel_mod) |pm| {
+        const run_parallel_test = b.addRunArtifact(b.addTest(.{ .root_module = pm }));
+        test_parallel_step.dependOn(&run_parallel_test.step);
+        test_step.dependOn(&run_parallel_test.step);
+    }
+
     // Separate step for just unit tests
     const unit_test_step = b.step("test-unit", "Run unit tests");
     unit_test_step.dependOn(&run_unit_tests.step);
+    unit_test_step.dependOn(&run_validation_tests.step);
 
     const integration_test_step = b.step("test-integration", "Run integration tests");
     integration_test_step.dependOn(&run_integration_tests.step);
@@ -145,6 +171,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     check_mod.addOptions("build_options", config_options);
+    check_mod.addImport("validation", validation_mod);
     if (yaml_mod) |m| check_mod.addImport("yaml", m);
     if (toml_mod) |m| check_mod.addImport("toml", m);
     if (json_mod) |m| check_mod.addImport("json", m);
@@ -162,6 +189,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .Debug,
     });
     docs_mod.addOptions("build_options", config_options);
+    docs_mod.addImport("validation", validation_mod);
     if (yaml_mod) |m| docs_mod.addImport("yaml", m);
     if (toml_mod) |m| docs_mod.addImport("toml", m);
     if (json_mod) |m| docs_mod.addImport("json", m);

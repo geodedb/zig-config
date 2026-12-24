@@ -60,6 +60,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const tp = @import("thread_pool");
+const validation = @import("validation");
 
 // ============================================================================
 // Global Thread Pool
@@ -235,6 +236,20 @@ pub fn deinitPool() void {
     pool_initialized = false;
 }
 
+/// Runs every chunk once, in the pool as far as it executes them and in the
+/// calling thread otherwise. The pool may take only a part of a batch, and it
+/// drops waiting tasks when it is cancelled.
+fn runChunks(pool: *tp.ThreadPool, batch: []const tp.BatchTask, chunks: anytype) void {
+    // `pool.waitGroup()` would assert that the pool still runs.
+    var wg: tp.WaitGroup = .{};
+    // After an error the pool has taken no task: all chunks are left.
+    _ = pool.submitBatch(batch, .{ .wait_group = &wg }) catch {};
+    wg.wait();
+    for (chunks) |*chunk| {
+        if (!chunk.done) chunk.run();
+    }
+}
+
 // ============================================================================
 // Parallel File Loading
 // ============================================================================
@@ -266,11 +281,17 @@ const FileLoadItemCtx = struct {
     input: *const FileLoadInput,
     result: *FileLoadResult,
     allocator: std.mem.Allocator,
+    done: bool = false,
+
+    fn run(self: *FileLoadItemCtx) void {
+        self.result.* = loadFile(self.allocator, self.input.*);
+        self.done = true;
+    }
 };
 
 fn fileLoadTaskFn(raw_ctx: *anyopaque, _: *tp.TaskContext) void {
     const ctx: *FileLoadItemCtx = @ptrCast(@alignCast(raw_ctx));
-    ctx.result.* = loadFile(ctx.allocator, ctx.input.*);
+    ctx.run();
 }
 
 /// Load multiple configuration files in parallel.
@@ -329,19 +350,10 @@ pub fn parallelFileLoad(
         batch[i] = .{ .task_fn = fileLoadTaskFn, .ctx = &ctxs[i] };
     }
 
-    var wg = getPool().waitGroup();
-    _ = getPool().submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        // Sequential fallback on error: single-threaded, so the raw allocator
-        // is safe here.
-        for (inputs, 0..) |input, i| {
-            results[i] = loadFile(allocator, input);
-        }
-        return;
-    };
-    wg.wait();
+    runChunks(getPool(), batch[0..n], ctxs[0..n]);
 
     // Handle any items beyond MAX_CHUNKS sequentially. This runs on the calling
-    // thread after `wg.wait()`, so no worker is concurrently allocating; the
+    // thread after `runChunks`, so no worker is concurrently allocating; the
     // raw allocator is safe.
     if (inputs.len > MAX_CHUNKS) {
         for (inputs[MAX_CHUNKS..], MAX_CHUNKS..) |input, i| {
@@ -444,15 +456,24 @@ fn readErrorMessage(err: anyerror) []const u8 {
 pub const ValidationRule = struct {
     field: []const u8,
     rule_type: RuleType,
+    /// What the rule compares with, see `RuleType`. A rule whose parameter is
+    /// missing or malformed makes the field invalid.
     param: ?[]const u8,
 };
 
 /// Rule types
 pub const RuleType = enum {
+    /// The value is not empty. No parameter.
     required,
+    /// Parameter: the smallest length in bytes, e.g. `3`.
     min_length,
+    /// Parameter: the largest length in bytes, e.g. `64`.
     max_length,
+    /// Parameter: a pattern as for `validation.matchPattern`; it must match
+    /// the whole value.
     pattern,
+    /// The value is an integer within bounds. Parameter: `min..max`, both
+    /// inclusive; one of them may be left out, e.g. `1..65535` or `0..`.
     range,
 };
 
@@ -468,11 +489,17 @@ const ValidateItemCtx = struct {
     rule: *const ValidationRule,
     value: []const u8,
     result: *ValidationResult,
+    done: bool = false,
+
+    fn run(self: *ValidateItemCtx) void {
+        self.result.* = validateField(self.rule.*, self.value);
+        self.done = true;
+    }
 };
 
 fn validateTaskFn(raw_ctx: *anyopaque, _: *tp.TaskContext) void {
     const ctx: *ValidateItemCtx = @ptrCast(@alignCast(raw_ctx));
-    ctx.result.* = validateField(ctx.rule.*, ctx.value);
+    ctx.run();
 }
 
 /// Validate multiple configuration fields in parallel.
@@ -514,15 +541,7 @@ pub fn parallelValidate(
         batch[i] = .{ .task_fn = validateTaskFn, .ctx = &ctxs[i] };
     }
 
-    var wg = getPool().waitGroup();
-    _ = getPool().submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        // Sequential fallback on error
-        for (rules, 0..) |rule, i| {
-            results[i] = validateField(rule, values[i]);
-        }
-        return;
-    };
-    wg.wait();
+    runChunks(getPool(), batch[0..n], ctxs[0..n]);
 
     // Handle any items beyond MAX_CHUNKS sequentially
     if (rules.len > MAX_CHUNKS) {
@@ -533,33 +552,41 @@ pub fn parallelValidate(
 }
 
 fn validateField(rule: ValidationRule, value: []const u8) ValidationResult {
+    const problem = ruleError(rule, value);
+    return .{ .valid = problem == null, .field = rule.field, .error_msg = problem };
+}
+
+/// Why `value` does not satisfy `rule`, or null if it does.
+fn ruleError(rule: ValidationRule, value: []const u8) ?[]const u8 {
+    if (rule.rule_type == .required) return if (value.len == 0) "required field is empty" else null;
+    const param = rule.param orelse return "rule has no parameter";
     switch (rule.rule_type) {
-        .required => {
-            if (value.len == 0) {
-                return .{ .valid = false, .field = rule.field, .error_msg = "required field is empty" };
-            }
-        },
+        .required => unreachable,
         .min_length => {
-            if (rule.param) |param| {
-                const min = std.fmt.parseInt(usize, param, 10) catch 0;
-                if (value.len < min) {
-                    return .{ .valid = false, .field = rule.field, .error_msg = "value too short" };
-                }
-            }
+            const min = std.fmt.parseInt(usize, param, 10) catch return "malformed min_length";
+            return if (value.len < min) "value too short" else null;
         },
         .max_length => {
-            if (rule.param) |param| {
-                const max = std.fmt.parseInt(usize, param, 10) catch std.math.maxInt(usize);
-                if (value.len > max) {
-                    return .{ .valid = false, .field = rule.field, .error_msg = "value too long" };
-                }
-            }
+            const max = std.fmt.parseInt(usize, param, 10) catch return "malformed max_length";
+            return if (value.len > max) "value too long" else null;
         },
-        .pattern, .range => {
-            // Pattern and range validation would go here
+        .pattern => return if (validation.matchPattern(param, value)) null else "value does not match the pattern",
+        .range => {
+            const separator = std.mem.indexOf(u8, param, "..") orelse return "malformed range";
+            const min = parseBound(param[0..separator]) catch return "malformed range";
+            const max = parseBound(param[separator + 2 ..]) catch return "malformed range";
+            if (min == null and max == null) return "malformed range";
+            if (min != null and max != null and min.? > max.?) return "malformed range";
+            const number = std.fmt.parseInt(i64, value, 10) catch return "value is not an integer";
+            if (min) |bound| if (number < bound) return "value too small";
+            if (max) |bound| if (number > bound) return "value too large";
+            return null;
         },
     }
-    return .{ .valid = true, .field = rule.field, .error_msg = null };
+}
+
+fn parseBound(text: []const u8) !?i64 {
+    return if (text.len == 0) null else try std.fmt.parseInt(i64, text, 10);
 }
 
 // ============================================================================
@@ -590,11 +617,17 @@ const SerializeItemCtx = struct {
     input: *const SerializeInput,
     result: *SerializeResult,
     allocator: std.mem.Allocator,
+    done: bool = false,
+
+    fn run(self: *SerializeItemCtx) void {
+        self.result.* = serializeData(self.allocator, self.input.*);
+        self.done = true;
+    }
 };
 
 fn serializeTaskFn(raw_ctx: *anyopaque, _: *tp.TaskContext) void {
     const ctx: *SerializeItemCtx = @ptrCast(@alignCast(raw_ctx));
-    ctx.result.* = serializeData(ctx.allocator, ctx.input.*);
+    ctx.run();
 }
 
 /// Serialize configuration to multiple formats in parallel.
@@ -648,18 +681,10 @@ pub fn parallelSerialize(
         batch[i] = .{ .task_fn = serializeTaskFn, .ctx = &ctxs[i] };
     }
 
-    var wg = getPool().waitGroup();
-    _ = getPool().submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        // Sequential fallback on error: single-threaded, raw allocator is safe.
-        for (inputs, 0..) |input, i| {
-            results[i] = serializeData(allocator, input);
-        }
-        return;
-    };
-    wg.wait();
+    runChunks(getPool(), batch[0..n], ctxs[0..n]);
 
     // Handle any items beyond MAX_CHUNKS sequentially. Runs on the calling
-    // thread after `wg.wait()`; no worker is concurrently allocating.
+    // thread after `runChunks`; no worker is concurrently allocating.
     if (inputs.len > MAX_CHUNKS) {
         for (inputs[MAX_CHUNKS..], MAX_CHUNKS..) |input, i| {
             results[i] = serializeData(allocator, input);
@@ -933,6 +958,53 @@ test "parallel validate - max_length" {
     }
 }
 
+test "every rule type is checked" {
+    const cases = [_]struct { RuleType, ?[]const u8, []const u8, bool }{
+        .{ .range, "1..10", "1", true },
+        .{ .range, "1..10", "10", true },
+        .{ .range, "1..10", "0", false },
+        .{ .range, "1..10", "11", false },
+        .{ .range, "-5..-1", "-3", true },
+        .{ .range, "-5..-1", "0", false },
+        .{ .range, "1..", "9999", true },
+        .{ .range, "1..", "0", false },
+        .{ .range, "..10", "-9999", true },
+        .{ .range, "..10", "11", false },
+        .{ .range, "1..10", "", false },
+        .{ .range, "1..10", "5x", false },
+        .{ .range, "1..10", "99999999999999999999", false },
+        .{ .range, "..", "5", false },
+        .{ .range, "10..1", "5", false },
+        .{ .range, "1-10", "5", false },
+        .{ .range, "a..b", "5", false },
+        .{ .range, "", "5", false },
+        .{ .range, null, "5", false },
+        .{ .pattern, "[a-z]+", "abc", true },
+        .{ .pattern, "[a-z]+", "abc1", false },
+        .{ .pattern, "[a-z", "a", false },
+        .{ .pattern, null, "abc", false },
+        .{ .min_length, "3", "abc", true },
+        .{ .min_length, "3", "ab", false },
+        .{ .min_length, "three", "abc", false },
+        .{ .min_length, "-1", "abc", false },
+        .{ .min_length, null, "abc", false },
+        .{ .max_length, "3", "abc", true },
+        .{ .max_length, "3", "abcd", false },
+        .{ .max_length, "three", "abc", false },
+        .{ .max_length, "", "abc", false },
+        .{ .max_length, null, "abc", false },
+        .{ .required, null, "a", true },
+        .{ .required, null, "", false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{t} '{s}' value '{s}'\n", .{ case[0], case[1] orelse "(none)", case[2] });
+        var results: [1]ValidationResult = undefined;
+        parallelValidate(&.{.{ .field = "f", .rule_type = case[0], .param = case[1] }}, &.{case[2]}, &results);
+        try std.testing.expectEqual(case[3], results[0].valid);
+        try std.testing.expectEqual(case[3], results[0].error_msg == null);
+    }
+}
+
 test "parallel serialize - basic" {
     var inputs: [4]SerializeInput = undefined;
     var results: [4]SerializeResult = undefined;
@@ -943,6 +1015,7 @@ test "parallel serialize - basic" {
     inputs[3] = .{ .format = .json, .data = "test" };
 
     parallelSerialize(std.testing.allocator, &inputs, &results);
+    defer for (results) |result| if (result.output) |output| std.testing.allocator.free(output);
 
     for (results) |result| {
         try std.testing.expect(result.success);
@@ -1031,6 +1104,7 @@ test "parallel serialize - 2 formats uses sequential fallback (PERF-42)" {
     inputs[1] = .{ .format = .yaml, .data = "test" };
 
     parallelSerialize(std.testing.allocator, &inputs, &results);
+    defer for (results) |result| if (result.output) |output| std.testing.allocator.free(output);
 
     try std.testing.expect(results[0].success);
     try std.testing.expect(results[1].success);
@@ -1046,6 +1120,7 @@ test "parallel serialize - 3 formats uses sequential fallback (PERF-42)" {
     inputs[2] = .{ .format = .toml, .data = "data" };
 
     parallelSerialize(std.testing.allocator, &inputs, &results);
+    defer for (results) |result| if (result.output) |output| std.testing.allocator.free(output);
 
     for (results) |result| {
         try std.testing.expect(result.success);
@@ -1089,4 +1164,115 @@ test "getPool returns consistent pointer across calls (PERF-41)" {
     const p1 = getPool();
     const p2 = getPool();
     try std.testing.expectEqual(p1, p2);
+}
+
+// Every item is processed exactly once, whatever the pool does with a batch.
+
+const max_items = 1025;
+const item_counts = [_]usize{ 1, 63, 64, 65, 127, 129, 1000, max_items };
+/// `marks[0..i]` stands for item `i` where an item can only carry a string.
+const marks: [max_items]u8 = @splat('x');
+
+/// Keeps the only worker of a test pool busy until the batch under test was
+/// submitted or, with `cancelled`, until it was cancelled.
+const Gate = struct {
+    pool: *tp.ThreadPool,
+    cancelled: bool,
+    entered: std.atomic.Value(bool) = .init(false),
+
+    fn hold(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
+        const self: *Gate = @ptrCast(@alignCast(ctx_ptr));
+        self.entered.store(true, .release);
+        while (true) {
+            const stats = self.pool.statsSnapshot();
+            if (if (self.cancelled) stats.cancelled > 0 else stats.submitted > 1) return;
+            std.Thread.yield() catch {};
+        }
+    }
+
+    fn cancel(self: *Gate) void {
+        while (self.pool.statsSnapshot().submitted < 2) std.Thread.yield() catch {};
+        self.pool.shutdown(.cancel_pending, null) catch {};
+    }
+};
+
+/// Runs `check` with every item count, then with a pool that takes only one
+/// task of the batch, one that cancels the batch and one that is shut down.
+fn checkEveryItem(check: *const fn (len: usize) anyerror!void) !void {
+    defer deinitPool();
+    for (item_counts) |len| {
+        errdefer std.debug.print("item count {d}\n", .{len});
+        try check(len);
+    }
+    for ([_]bool{ false, true }) |cancelled| {
+        errdefer std.debug.print("batch cancelled: {}\n", .{cancelled});
+        deinitPool();
+        global_pool = try tp.ThreadPool.init(std.heap.page_allocator, .{
+            .min_threads = 1,
+            .max_threads = 1,
+            .queue_capacity = if (cancelled) 128 else 2,
+        });
+        pool_initialized = true;
+        const pool = getPool();
+        var gate: Gate = .{ .pool = pool, .cancelled = cancelled };
+        _ = try pool.submit(Gate.hold, &gate, .{});
+        while (!gate.entered.load(.acquire)) std.Thread.yield() catch {};
+        const canceller = if (cancelled) try std.Thread.spawn(.{}, Gate.cancel, .{&gate}) else null;
+        defer if (canceller) |t| t.join();
+        try check(1000);
+    }
+    errdefer std.debug.print("pool shut down\n", .{});
+    try check(1000);
+}
+
+fn checkFileLoad(len: usize) !void {
+    var inputs: [max_items]FileLoadInput = undefined;
+    var results: [max_items]FileLoadResult = undefined;
+    // The empty path is refused before any file access.
+    @memset(&inputs, .{ .path = "", .format = .auto });
+    @memset(&results, .{ .success = true, .content = null, .error_msg = null });
+    parallelFileLoad(std.testing.allocator, inputs[0..len], results[0..len]);
+    for (results[0..len]) |result| try std.testing.expect(!result.success);
+}
+
+test "parallelFileLoad loads every file once" {
+    try checkEveryItem(checkFileLoad);
+}
+
+fn checkValidate(len: usize) !void {
+    var inputs: [max_items]ValidationRule = undefined;
+    var results: [max_items]ValidationResult = undefined;
+    var values: [max_items][]const u8 = undefined;
+    for (&inputs, &values, 0..) |*input, *value, i| {
+        input.* = .{ .field = marks[0..i], .rule_type = .required, .param = null };
+        value.* = if (i % 2 == 0) "v" else "";
+    }
+    @memset(&results, .{ .valid = false, .field = "", .error_msg = null });
+    parallelValidate(inputs[0..len], values[0..len], results[0..len]);
+    for (results[0..len], 0..) |result, i| {
+        try std.testing.expectEqual(i, result.field.len);
+        try std.testing.expectEqual(i % 2 == 0, result.valid);
+    }
+}
+
+test "parallelValidate checks every field once" {
+    try checkEveryItem(checkValidate);
+}
+
+fn checkSerialize(len: usize) !void {
+    var inputs: [max_items]SerializeInput = undefined;
+    var results: [max_items]SerializeResult = undefined;
+    for (&inputs, 0..) |*input, i| input.* = .{ .format = .json, .data = marks[0..@max(1, i)] };
+    @memset(&results, .{ .success = false, .output = null });
+    // An input encoded twice would leak its first output.
+    parallelSerialize(std.testing.allocator, inputs[0..len], results[0..len]);
+    defer for (results[0..len]) |result| if (result.output) |output| std.testing.allocator.free(output);
+    for (results[0..len], 0..) |result, i| {
+        const output = result.output orelse return error.NoResult;
+        try std.testing.expectEqual(@max(1, i), std.mem.count(u8, output, "x"));
+    }
+}
+
+test "parallelSerialize encodes every input once" {
+    try checkEveryItem(checkSerialize);
 }
