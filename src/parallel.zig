@@ -378,7 +378,7 @@ fn loadFile(allocator: std.mem.Allocator, input: FileLoadInput) FileLoadResult {
     }
 
     const io = std.Io.Threaded.global_single_threaded.io();
-    const file = openFileReadNoFollow(input.path) catch |err| {
+    const file = std.Io.Dir.cwd().openFile(io, input.path, .{}) catch |err| {
         return .{ .success = false, .content = null, .error_msg = openErrorMessage(err) };
     };
     defer file.close(io);
@@ -388,35 +388,6 @@ fn loadFile(allocator: std.mem.Allocator, input: FileLoadInput) FileLoadResult {
     };
 
     return .{ .success = true, .content = content, .error_msg = null };
-}
-
-/// Open `path` read-only without following a terminal symlink.
-///
-/// Mirrors `secret.openFileReadNoFollow`. This module is compiled standalone and
-/// cannot import `secret.zig`, so the no-follow open is replicated here to keep
-/// the read symlink-resistant (CWE-59). On POSIX this uses an atomic
-/// `O_NOFOLLOW` open; on Windows it falls back to a stat-then-open with the same
-/// TOCTOU caveat documented in `secret.zig` (SEC-06).
-fn openFileReadNoFollow(path: []const u8) !std.Io.File {
-    if (builtin.os.tag == .windows) {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const md = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch null;
-        if (md) |m| {
-            if (m.kind == .sym_link) return error.SymlinkNotAllowed;
-        }
-        return std.Io.Dir.cwd().openFile(io, path, .{});
-    }
-
-    const fd = std.posix.openat(
-        std.posix.AT.FDCWD,
-        path,
-        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true },
-        0,
-    ) catch |err| switch (err) {
-        error.SymLinkLoop => return error.SymlinkNotAllowed,
-        else => return err,
-    };
-    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
 }
 
 /// Read an open file to EOF into an owned slice, capped at `max_size` bytes
@@ -433,7 +404,6 @@ fn openErrorMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.FileNotFound => "file not found",
         error.AccessDenied => "access denied",
-        error.SymlinkNotAllowed => "symlink not allowed",
         error.IsDir => "path is a directory",
         else => "failed to open file",
     };

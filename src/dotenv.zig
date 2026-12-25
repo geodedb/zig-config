@@ -13,9 +13,8 @@ const environ = @import("environ.zig");
 const secret = @import("secret.zig");
 const limits = @import("limits.zig");
 
-// Security: Import helpers for symlink and path traversal protection (CWE-59, CWE-22, #72, #74)
+// Security: path traversal protection (CWE-22, #74)
 const isPathSafe = secret.isPathSafe;
-const openFileReadNoFollow = secret.openFileReadNoFollow;
 
 /// Environment variable entry.
 /// When returned by `load()`, the `.key` and `.value` slices are independently
@@ -42,29 +41,10 @@ pub fn freeEntries(entries: []const EnvEntry, allocator: Allocator) void {
 /// Load environment variables from a .env file.
 /// The caller owns the returned slice and every `.key`/`.value` within it.
 /// Free with `freeEntries(entries, allocator)` when done.
-/// Security: Validates path and rejects symlinks (CWE-22, CWE-59, #72, #74)
+/// A missing file gives no entries; one that cannot be read is an error.
+/// Security: Validates path (CWE-22, #74)
 pub fn load(path: []const u8, allocator: Allocator) ![]EnvEntry {
-    // Security: Validate path does not contain traversal sequences (CWE-22, #74)
-    if (!isPathSafe(path)) {
-        return try allocator.alloc(EnvEntry, 0);
-    }
-
-    const de_io = std.Io.Threaded.global_single_threaded.io();
-    const file = openFileReadNoFollow(path) catch {
-        return try allocator.alloc(EnvEntry, 0);
-    };
-    defer file.close(de_io);
-
-    // Q-NEW-08: A successful OPEN means the file exists and is readable, so a
-    // subsequent READ error is real and must NOT be masked as "no file".
-    // Propagate OutOfMemory and StreamTooLong (file exceeds MAX_DOTENV_FILE_SIZE);
-    // only the file-OPEN catch above keeps the optional-file "missing → empty"
-    // behavior.
-    const content = secret.readFileToEnd(file, allocator, limits.MAX_DOTENV_FILE_SIZE) catch |e| switch (e) {
-        error.OutOfMemory => return e,
-        error.StreamTooLong => return e,
-        else => return try allocator.alloc(EnvEntry, 0),
-    };
+    const content = try readContent(path, allocator) orelse return allocator.alloc(EnvEntry, 0);
     defer allocator.free(content);
 
     // Delegate parsing to the canonical parseContent implementation (NEW-01).
@@ -98,6 +78,19 @@ pub fn load(path: []const u8, allocator: Allocator) ![]EnvEntry {
     return owned.toOwnedSlice(allocator);
 }
 
+/// The content of the file, or null if there is none.
+fn readContent(path: []const u8, allocator: Allocator) !?[]u8 {
+    // Security: Validate path does not contain traversal sequences (CWE-22, #74)
+    if (!isPathSafe(path)) return error.PathTraversalDetected;
+
+    const file = secret.openConfigFile(path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    defer file.close(std.Io.Threaded.global_single_threaded.io());
+    return try secret.readFileToEnd(file, allocator, limits.MAX_DOTENV_FILE_SIZE);
+}
+
 /// Environment map for looking up dotenv values
 /// Use this to apply dotenv values to your application
 pub const EnvMap = struct {
@@ -122,6 +115,20 @@ pub const EnvMap = struct {
             self.allocator.free(entry.value_ptr.*);
         }
         self.entries.deinit();
+    }
+
+    /// Store copies of both; a value that is there already is replaced.
+    fn put(self: *Self, key: []const u8, value: []const u8) Allocator.Error!void {
+        const owned_value = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(owned_value);
+        if (self.entries.getPtr(key)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = owned_value;
+            return;
+        }
+        const owned_key = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned_key);
+        try self.entries.put(owned_key, owned_value);
     }
 
     /// Get a value by key
@@ -155,23 +162,13 @@ pub const EnvMap = struct {
 
 /// Load and apply dotenv file, returning an EnvMap for lookups
 /// This is the recommended way to use dotenv values
-/// Security: Validates path and rejects symlinks (CWE-22, CWE-59, #72, #74)
+/// A missing file gives an empty map; one that cannot be read is an error.
+/// Security: Validates path (CWE-22, #74)
 pub fn loadAndApply(path: []const u8, allocator: Allocator) !EnvMap {
     var map = EnvMap.init(allocator);
     errdefer map.deinit();
 
-    // Security: Validate path does not contain traversal sequences (CWE-22, #74)
-    if (!isPathSafe(path)) {
-        return map; // Return empty map for security violations
-    }
-
-    const lm_io = std.Io.Threaded.global_single_threaded.io();
-    const file = openFileReadNoFollow(path) catch {
-        return map; // Return empty map if file doesn't exist
-    };
-    defer file.close(lm_io);
-
-    const content = try secret.readFileToEnd(file, allocator, limits.MAX_DOTENV_FILE_SIZE);
+    const content = try readContent(path, allocator) orelse return map;
     defer allocator.free(content);
 
     try applyContent(&map, content);
@@ -186,12 +183,7 @@ pub fn applyContent(map: *EnvMap, content: []const u8) !void {
     const entries = try parseContent(content, map.allocator);
     defer map.allocator.free(entries);
 
-    for (entries) |entry| {
-        const owned_key = try map.allocator.dupe(u8, entry.key);
-        errdefer map.allocator.free(owned_key);
-        const owned_value = try map.allocator.dupe(u8, entry.value);
-        try map.entries.put(owned_key, owned_value);
-    }
+    for (entries) |entry| try map.put(entry.key, entry.value);
 }
 
 /// Apply loaded entries to an EnvMap
@@ -200,11 +192,7 @@ pub fn apply(entries: []const EnvEntry, allocator: Allocator) !EnvMap {
     var map = EnvMap.init(allocator);
     errdefer map.deinit();
 
-    for (entries) |entry| {
-        const owned_key = try allocator.dupe(u8, entry.key);
-        const owned_value = try allocator.dupe(u8, entry.value);
-        try map.entries.put(owned_key, owned_value);
-    }
+    for (entries) |entry| try map.put(entry.key, entry.value);
 
     return map;
 }
@@ -222,6 +210,7 @@ pub fn apply(entries: []const EnvEntry, allocator: Allocator) !EnvMap {
 /// on the result of this function -- that is only for slices from `load()`.
 pub fn parseContent(content: []const u8, allocator: Allocator) ![]EnvEntry {
     var entries: std.ArrayList(EnvEntry) = .empty;
+    errdefer entries.deinit(allocator);
 
     var lines = mem.splitScalar(u8, content, '\n');
     while (lines.next()) |line| {

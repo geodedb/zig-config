@@ -834,11 +834,15 @@ pub fn Loader(comptime T: type) type {
         /// Load one file. Returns `FileNotFound` if there is none, and an error
         /// for everything else that keeps it from being read.
         pub fn loadFromPath(self: *Self, path: []const u8, source: Source) LoadError!void {
+            return self.loadFromPathAs(path, .auto, source);
+        }
+
+        /// Like `loadFromPath`; `.auto` takes the format from the extension.
+        pub fn loadFromPathAs(self: *Self, path: []const u8, format: Format, source: Source) LoadError!void {
             const content = try self.readFile(path, limits.MAX_CONFIG_FILE_SIZE);
             defer self.allocator.free(content);
 
-            const format = Format.fromExtension(path);
-            try self.parseContent(content, format, source, path);
+            try self.parseContent(content, if (format == .auto) Format.fromExtension(path) else format, source, path);
         }
 
         fn readFile(self: *Self, path: []const u8, max_size: usize) LoadError![]u8 {

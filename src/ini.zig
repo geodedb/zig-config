@@ -31,7 +31,6 @@ const limits = @import("limits.zig");
 
 // Security: Import helpers for symlink and path traversal protection (CWE-59, CWE-22, #72, #74)
 const isPathSafe = secret.isPathSafe;
-const openFileReadNoFollow = secret.openFileReadNoFollow;
 
 /// INI parsing errors
 pub const IniError = error{
@@ -199,17 +198,14 @@ pub fn parse(allocator: Allocator, content: []const u8) IniError!IniDocument {
 }
 
 /// Parse INI from a file
-/// Security: Validates path and rejects symlinks (CWE-22, CWE-59, #72, #74)
+/// Security: Validates path (CWE-22, #74); follows symbolic links
 pub fn parseFile(allocator: Allocator, path: []const u8) !IniDocument {
     // Security: Validate path does not contain traversal sequences (CWE-22, #74)
     if (!isPathSafe(path)) {
         return error.PathTraversalDetected;
     }
 
-    const file = openFileReadNoFollow(path) catch |err| switch (err) {
-        error.SymlinkNotAllowed => return error.SymlinkNotAllowed,
-        else => return err,
-    };
+    const file = try secret.openConfigFile(path);
     const ini_io = std.Io.Threaded.global_single_threaded.io();
     defer file.close(ini_io);
 

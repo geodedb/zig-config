@@ -14,7 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Loader` returns an error for files that cannot be read or parsed (`IoError`, `ParseError`) and for values that do not fit their field (`InvalidValue`), from every source; the log names the file and the key. `on_invalid = .warn` goes on without them. Missing files are still allowed, except the one in `config_path`, and with `optional = false` one must exist (SONNY-8461).
 - `Loader` reads TOML and YAML with the libraries that `parseFile` uses: strings in TOML need quotes, comments are not part of a value, and a nested key sets the field named by its path (`@"server.port"`), no longer the field of the same last name (SONNY-8461).
 - `Loader` applies the documented precedence in any order of loading: override, flags, environment, `.env` (new `Source.dotenv`), project file and `config_path`, user, system. `config_path` had the precedence of a flag before and now yields to the environment and `.env` (SONNY-8461).
-- `Loader` follows symbolic links to configuration files; a path with `..` gives `PathTraversalDetected` instead of `FileNotFound` (SONNY-8461).
+- All functions that read configuration files (`Loader`, `AsyncLoader`, `loadParallel`, `parallelFileLoad`, `parseFile` of every format, `.env`) follow symbolic links, and `Watcher` sees changes of the file behind a link; files that are written and secrets still must not be links (SONNY-8461).
+- `AsyncLoader` and `loadParallel` return an error for files that cannot be read or parsed and for invalid values (`AsyncLoader.on_invalid = .warn` goes on without them); missing files are still allowed. `AsyncLoader` uses the format given to `addFile` and no longer reads files in the working directory that were not added (SONNY-8461).
+- `loadDotenv` and `loadAndApplyDotenv` return an error for a file that exists but cannot be read, and `PathTraversalDetected` for a path with `..` (SONNY-8461).
+- `Loader`: a path with `..` gives `PathTraversalDetected` instead of `FileNotFound` (SONNY-8461).
 - `parseBool` accepts any case and returns `InvalidValue` for everything that is not a boolean (SONNY-8461).
 - A struct with a field type that `Loader` cannot set no longer compiles; before, such fields were ignored (SONNY-8461).
 
@@ -30,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Parallel functions process every item, also when the pool takes only a part (SONNY-8461).
 - `parallelValidate` checks `pattern` and `range` rules (parameter `min..max`); a rule with a missing or malformed parameter makes the field invalid (SONNY-8461).
 - Aliases, environment bindings, the prefix of `automaticEnv` and the key delimiter stay valid after `Loader.reset`, and the loader copies the keys it is given (SONNY-8461).
+- `FormatRegistry.parseFile` applies the path rules of `parseFile` to registered formats, too (SONNY-8461).
+- Repeated variables in `.env` files and failed allocations while they are read no longer leak memory (SONNY-8461).
 - `Loader` limits the nesting of values to 128 levels in all formats (SONNY-8461).
 
 ## [0.1.20] - 2026-12-21

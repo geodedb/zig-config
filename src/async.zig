@@ -59,7 +59,6 @@ const limits = @import("limits.zig");
 
 // Security: Import helpers for symlink and path traversal protection (CWE-59, CWE-22, #72, #74)
 const isPathSafe = secret.isPathSafe;
-const openFileReadNoFollow = secret.openFileReadNoFollow;
 
 /// Async loading errors
 pub const AsyncError = error{
@@ -117,6 +116,9 @@ pub fn AsyncLoader(comptime T: type) type {
         /// only in `deinit()` (S-NEW-01: previously freed via `defer` inside
         /// the worker, dangling the returned config's strings).
         worker_loader: ?loader_mod.Loader(T),
+        /// Files that cannot be read or parsed and invalid values. Set it
+        /// before `startAsync`. Missing files are always allowed.
+        on_invalid: loader_mod.OnInvalid = .fail,
 
         const Self = @This();
 
@@ -258,10 +260,11 @@ pub fn AsyncLoader(comptime T: type) type {
             // On the error paths we deinit the local loader directly since its
             // partial config is never published to the caller.
             var loader = loader_mod.Loader(T).init(self.allocator);
+            loader.on_invalid = self.on_invalid;
 
             // Load each file
             for (self.files.items) |file| {
-                self.loadFile(&loader, file.path, file.format) catch |e| {
+                self.loadFile(&loader, file) catch |e| {
                     loader.deinit();
                     self.mutex.lock();
                     self.result.state = .failed;
@@ -275,7 +278,8 @@ pub fn AsyncLoader(comptime T: type) type {
             const config = loader.load(.{
                 .app_name = "async",
                 .use_xdg = false,
-                .optional = true,
+                .use_cwd = false,
+                .on_invalid = self.on_invalid,
             }) catch |e| {
                 loader.deinit();
                 self.mutex.lock();
@@ -294,34 +298,11 @@ pub fn AsyncLoader(comptime T: type) type {
             self.mutex.unlock();
         }
 
-        fn loadFile(self: *Self, loader: *loader_mod.Loader(T), path: []const u8, format: Format) !void {
-            _ = format;
-            _ = self;
-
-            // Security: Validate path does not contain traversal sequences (CWE-22, #74)
-            // P3-R3: Return an error instead of silently skipping, so the caller
-            // (loadThreadFn) can surface it via result.state = .failed.
-            if (!isPathSafe(path)) {
-                return error.PathTraversalDetected;
-            }
-
-            const aio = std.Io.Threaded.global_single_threaded.io();
-            const file = openFileReadNoFollow(path) catch {
-                return; // File not found is ok for optional configs
-            };
-            defer file.close(aio);
-
-            const content = try secret.readFileToEnd(file, loader.allocator, limits.MAX_CONFIG_FILE_SIZE);
-            defer loader.allocator.free(content);
-
-            // Parse and apply to loader
-            const detected_format = Format.fromExtension(path);
-            loader.parseContent(content, detected_format, .project, path) catch |err| switch (err) {
-                // NEW-11: Propagate OOM to loadThreadFn so it sets result.state = .failed.
-                // Previously this returned silently, causing the caller to see a config
-                // with missing data and no error indication.
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {}, // Parse errors on optional sources are non-critical
+        fn loadFile(self: *Self, loader: *loader_mod.Loader(T), file: AsyncFile) !void {
+            loader.loadFromPathAs(file.path, file.format, .project) catch |err| switch (err) {
+                error.FileNotFound => {},
+                error.IoError, error.ParseError => if (self.on_invalid == .fail) return err,
+                else => return err,
             };
         }
     };
@@ -405,6 +386,9 @@ pub const OwnedConfig = loader_mod.OwnedConfig;
 /// MUST call `.deinit()` on it when finished (S-NEW-01). Access the merged
 /// configuration via the handle's `.config` field; its `[]const u8` fields are
 /// valid only until `.deinit()`.
+///
+/// Later paths take precedence over earlier ones. Missing files are allowed;
+/// files that cannot be read or parsed and invalid values are errors.
 pub fn loadParallel(comptime T: type, allocator: Allocator, paths: []const []const u8) !OwnedConfig(T) {
     const ThreadContext = struct {
         path: []const u8,
@@ -415,21 +399,17 @@ pub fn loadParallel(comptime T: type, allocator: Allocator, paths: []const []con
 
     var contexts = try allocator.alloc(ThreadContext, paths.len);
     defer allocator.free(contexts);
+    for (paths, contexts) |path, *context| {
+        context.* = .{ .path = path, .allocator = allocator, .result = null, .err = null };
+    }
+    defer for (contexts) |context| {
+        if (context.result) |content| allocator.free(content);
+    };
 
     // Cap active threads to prevent unbounded spawning (#106)
     const max_threads = @min(paths.len, MAX_PARALLEL_THREADS);
     var threads = try allocator.alloc(?Thread, max_threads);
     defer allocator.free(threads);
-
-    // Initialize contexts
-    for (paths, 0..) |path, i| {
-        contexts[i] = .{
-            .path = path,
-            .allocator = allocator,
-            .result = null,
-            .err = null,
-        };
-    }
 
     // Process in batches of max_threads to bound concurrency (#106)
     var processed: usize = 0;
@@ -438,7 +418,7 @@ pub fn loadParallel(comptime T: type, allocator: Allocator, paths: []const []con
 
         // Spawn a batch of threads
         for (0..batch_size) |j| {
-            threads[j] = Thread.spawn(.{}, struct {
+            const load = struct {
                 fn load(c: *ThreadContext) void {
                     // Security: Validate path does not contain traversal sequences (CWE-22, #74)
                     if (!isPathSafe(c.path)) {
@@ -447,7 +427,7 @@ pub fn loadParallel(comptime T: type, allocator: Allocator, paths: []const []con
                     }
 
                     const cio = std.Io.Threaded.global_single_threaded.io();
-                    const file = openFileReadNoFollow(c.path) catch |e| {
+                    const file = secret.openConfigFile(c.path) catch |e| {
                         c.err = e;
                         return;
                     };
@@ -458,7 +438,12 @@ pub fn loadParallel(comptime T: type, allocator: Allocator, paths: []const []con
                         return;
                     };
                 }
-            }.load, .{&contexts[processed + j]}) catch null;
+            }.load;
+            const context = &contexts[processed + j];
+            threads[j] = Thread.spawn(.{}, load, .{context}) catch blk: {
+                load(context);
+                break :blk null;
+            };
         }
 
         // Wait for the batch to complete
@@ -478,15 +463,15 @@ pub fn loadParallel(comptime T: type, allocator: Allocator, paths: []const []con
     var loader = loader_mod.Loader(T).init(allocator);
     errdefer loader.deinit();
 
-    for (contexts, 0..) |ctx, i| {
-        if (ctx.result) |content| {
-            defer allocator.free(content);
-            const format = Format.fromExtension(paths[i]);
-            loader.parseContent(content, format, .project, paths[i]) catch |err| switch (err) {
-                error.OutOfMemory => break, // Stop processing on OOM
-                else => {}, // Parse errors on optional sources are non-critical
-            };
-        }
+    for (contexts) |context| {
+        if (context.err) |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
+            else => {
+                std.log.warn("config: cannot read {s}: {t}", .{ context.path, err });
+                return err;
+            },
+        };
+        try loader.parseContent(context.result.?, Format.fromExtension(context.path), .project, context.path);
     }
 
     // PERF-61: The parallel threads already populated the loader's config

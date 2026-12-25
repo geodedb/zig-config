@@ -102,7 +102,8 @@ Two-tier secret architecture:
 - Read secrets only from files or stdin (never flags or env)
 - `secureZero` for memory sanitization
 - `isPathSafe` / `isPathSafeStrict` for path traversal prevention
-- `openFileReadNoFollow` with `O_NOFOLLOW` to block symlink attacks (CWE-59)
+- `openFileReadNoFollow` with `O_NOFOLLOW` for secrets and files that are written (CWE-59);
+  `openConfigFile` follows links, as mounted configuration consists of them
 - `createFileNoFollow` with 0o600 permissions for safe writes
 
 **`encrypted_secrets.zig`** -- External secret providers:
@@ -243,7 +244,7 @@ Standard library usage: `std.json` for remote API response parsing (etcd/Consul)
 - **SSRF protection** -- All remote endpoints validated against private IP ranges, CGNAT, percent-encoding tricks, and DNS rebinding.
 - **Centralized limits** -- `limits.zig` prevents resource exhaustion across all I/O paths.
 - **Cross-platform abstraction** -- `environ.zig` and `xdg.zig` handle POSIX/Windows differences.
-- **Symlink attack prevention** -- `O_NOFOLLOW` on reads, `createFileNoFollow` on writes.
+- **Symlink attack prevention** -- `O_NOFOLLOW` on reads of secrets, `createFileNoFollow` on writes.
 - **Sensitive data protection** -- `SensitiveString` redacts credentials in logs and debug output.
 
 ## Security Considerations

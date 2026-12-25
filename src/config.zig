@@ -367,26 +367,19 @@ pub fn parseContent(allocator: Allocator, content: []const u8, format: Format) !
 }
 
 /// Parse configuration file with format auto-detected from extension
-/// Security: Validates path and rejects symlinks (CWE-22, CWE-59, #72, #74)
+/// Security: Validates path (CWE-22, #74); follows symbolic links
 pub fn parseFile(allocator: Allocator, path: []const u8) !Value {
     // Security: Validate path does not contain traversal sequences (CWE-22, #74)
     if (!secret.isPathSafe(path)) {
         return error.PathTraversalDetected;
     }
 
-    // INFO-4: Removed redundant isSymlink() stat check. openFileReadNoFollow()
-    // uses O_NOFOLLOW which atomically rejects symlinks at the kernel level,
-    // eliminating the TOCTOU window from the prior stat+open sequence.
     const pf_io = std.Io.Threaded.global_single_threaded.io();
     // Q-NEW-07: Propagate the real open error instead of collapsing every
     // failure into FileNotFound. The previous catch-all masked AccessDenied,
     // IsDir, SystemResources, NameTooLong, etc. as FileNotFound, hiding the
     // true cause from callers.
-    const file = secret.openFileReadNoFollow(path) catch |err| switch (err) {
-        error.SymlinkNotAllowed => return error.SymlinkNotAllowed,
-        error.FileNotFound => return error.FileNotFound,
-        else => |e| return e,
-    };
+    const file = try secret.openConfigFile(path);
     defer file.close(pf_io);
 
     const content = try secret.readFileToEnd(file, allocator, MAX_CONFIG_FILE_SIZE);
@@ -927,17 +920,16 @@ pub const FormatRegistry = struct {
 
     /// Parse file with auto-detection from extension
     pub fn parseFile(self: *const FormatRegistry, allocator: Allocator, path: []const u8) !Value {
+        // Security: Validate path does not contain traversal sequences (CWE-22, #74)
+        if (!secret.isPathSafe(path)) return error.PathTraversalDetected;
+
         // Get extension
         const ext = getExtension(path) orelse return error.UnknownFormat;
 
         // Check custom decoders first
         if (self.decoders.get(ext)) |decoder| {
             const cfg_io = std.Io.Threaded.global_single_threaded.io();
-            const file = secret.openFileReadNoFollow(path) catch |err| switch (err) {
-                error.SymlinkNotAllowed => return error.SymlinkNotAllowed,
-                error.FileNotFound => return error.FileNotFound,
-                else => return error.FileNotFound,
-            };
+            const file = try secret.openConfigFile(path);
             defer file.close(cfg_io);
 
             const content = try secret.readFileToEnd(file, allocator, MAX_CONFIG_FILE_SIZE);
@@ -1032,6 +1024,7 @@ test {
     _ = diff;
     _ = parallel;
     _ = @import("integration_test.zig");
+    _ = @import("config_files_test.zig");
 }
 
 test "FormatRegistry custom decoder" {

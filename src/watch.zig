@@ -42,8 +42,6 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const Thread = std.Thread;
 
-// Security: Import no-follow open helper for symlink attack prevention (CWE-59, #69)
-const openFileReadNoFollow = secret.openFileReadNoFollow;
 const posix = std.posix;
 
 /// Zig 0.16.0 compat: std.Thread.sleep was removed; use posix nanosleep directly.
@@ -345,10 +343,11 @@ const FileStat = struct {
 };
 
 fn getFileStat(path: []const u8) ?FileStat {
-    // Zig 0.16.0: fstatat was removed from posix; use Dir.statFile with
-    // follow_symlinks=false which maps to a single fstatat syscall on POSIX.
+    // Zig 0.16.0: fstatat was removed from posix; use Dir.statFile. It follows
+    // links like the functions that read the file, so that a change of the
+    // file behind them is seen.
     const io = std.Io.Threaded.global_single_threaded.io();
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return null;
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
     return .{
         .mtime = stat.mtime,
         .size = stat.size,
