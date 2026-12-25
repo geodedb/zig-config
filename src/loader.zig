@@ -1467,11 +1467,32 @@ pub fn detectFormatFromContent(content: []const u8) Format {
     return .toml;
 }
 
-/// Load configuration with options
-pub fn load(comptime T: type, options: LoadOptions, allocator: Allocator) LoadError!T {
+/// A loaded configuration together with the memory of its strings.
+///
+/// `[]const u8` and `?[]const u8` fields of `config` point into an arena of
+/// this handle. Call `deinit` when done, and do not use `config` or any of its
+/// strings after that.
+pub fn OwnedConfig(comptime T: type) type {
+    return struct {
+        config: T,
+        /// Its arena holds the strings of `config`.
+        loader: Loader(T),
+
+        const Self = @This();
+
+        pub fn deinit(self: *Self) void {
+            self.loader.deinit();
+        }
+    };
+}
+
+/// Load configuration with options. The caller owns the result and must
+/// `deinit` it; the strings in it are valid until then.
+pub fn load(comptime T: type, options: LoadOptions, allocator: Allocator) LoadError!OwnedConfig(T) {
     var loader = Loader(T).init(allocator);
-    defer loader.deinit();
-    return loader.load(options);
+    errdefer loader.deinit();
+    const config = try loader.load(options);
+    return .{ .config = config, .loader = loader };
 }
 
 test {

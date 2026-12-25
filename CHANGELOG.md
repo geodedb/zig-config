@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `watch.watchFile` returns `*Watcher` instead of `Watcher`; `deinit` frees it (SONNY-8461).
+- `load` returns `OwnedConfig(T)` like `loadParallel`: the configuration is in `.config`, and `deinit` frees its strings (SONNY-8461).
 
 ### Fixed
 

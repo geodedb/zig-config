@@ -1133,3 +1133,38 @@ test "GAP-0067: setFieldFromEnvKey matches mixed-case env keys" {
     // MYHOST should match myHost via case-insensitive comparison
     try std.testing.expectEqualStrings("mixed-case-value", ldr.config.myHost);
 }
+
+/// A file in a temporary directory, with a path for the loader.
+const TmpFile = struct {
+    tmp: std.testing.TmpDir,
+    path_buf: [128]u8 = undefined,
+
+    fn init(name: []const u8, content: []const u8) !TmpFile {
+        var self: TmpFile = .{ .tmp = std.testing.tmpDir(.{}) };
+        errdefer self.tmp.cleanup();
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = content });
+        return self;
+    }
+
+    fn deinit(self: *TmpFile) void {
+        self.tmp.cleanup();
+    }
+
+    fn path(self: *TmpFile, name: []const u8) []const u8 {
+        return std.fmt.bufPrint(&self.path_buf, ".zig-cache/tmp/{s}/{s}", .{ self.tmp.sub_path, name }) catch unreachable;
+    }
+};
+
+test "load returns strings that stay valid until deinit" {
+    var file = try TmpFile.init("c.toml", "name = \"from the file\"\n");
+    defer file.deinit();
+    const Config = struct { name: []const u8 = "default" };
+    var loaded = try loader_mod.load(Config, .{
+        .app_name = "zigconfig-test",
+        .env_prefix = "ZIGCONFIG_TEST_",
+        .use_xdg = false,
+        .config_path = file.path("c.toml"),
+    }, std.testing.allocator);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("from the file", loaded.config.name);
+}

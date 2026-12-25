@@ -396,30 +396,8 @@ pub fn AsyncLoaderWithCallback(comptime T: type) type {
 /// 16 is a reasonable upper bound for config file I/O concurrency.
 pub const MAX_PARALLEL_THREADS: usize = 16;
 
-/// Owned result of `loadParallel` (S-NEW-01).
-///
-/// The `config` is a shallow `T` whose `[]const u8` / `?[]const u8` fields
-/// point INTO an arena owned by this handle. Callers MUST call `deinit()` when
-/// done, and MUST NOT use `config` (or any string field) after `deinit()`.
-/// This replaces the previous `loadParallel` return-by-value, which dangled the
-/// config's strings as soon as the temporary loader's arena was freed.
-pub fn OwnedConfig(comptime T: type) type {
-    return struct {
-        /// The merged configuration. String fields are backed by `loader`'s arena.
-        config: T,
-        /// Backing loader whose arena owns the config's strings. Private detail;
-        /// kept alive until `deinit()`.
-        loader: loader_mod.Loader(T),
-
-        const Self = @This();
-
-        /// Release the arena backing `config`. After this call, `config` and
-        /// all of its string fields are invalid and must not be used.
-        pub fn deinit(self: *Self) void {
-            self.loader.deinit();
-        }
-    };
-}
+/// Owned result of `loadParallel`; call `deinit` when done.
+pub const OwnedConfig = loader_mod.OwnedConfig;
 
 /// Load multiple config files in parallel.
 ///
