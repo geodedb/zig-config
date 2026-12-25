@@ -1095,10 +1095,10 @@ test "Etcd.getPrefix with 0xFF prefix does not overflow (NEW-10)" {
     defer etcd.deinit();
 
     // "test\xFF" is a valid key (contains only allowed bytes)
-    // It should fail with RequestFailed (no server), not with an overflow panic.
+    // It should fail with ConnectionFailed (no server), not with an overflow panic.
     const result = etcd.getPrefix("valid-key");
     // This will fail because there's no server, but it should NOT panic
-    try std.testing.expectError(RemoteError.RequestFailed, result);
+    try std.testing.expectError(RemoteError.ConnectionFailed, result);
 }
 
 // ============================================================================

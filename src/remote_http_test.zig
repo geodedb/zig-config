@@ -35,6 +35,13 @@ const ReplyServer = struct {
     thread: std.Thread = undefined,
     replies: []const []const u8,
     url_buf: [64]u8 = undefined,
+    head_buf: [2048]u8 = undefined,
+    head_len: std.atomic.Value(usize) = .init(0),
+
+    /// The head of the last request
+    fn request(self: *const ReplyServer) []const u8 {
+        return self.head_buf[0..self.head_len.load(.acquire)];
+    }
 
     fn start(self: *ReplyServer, replies: []const []const u8) ![]const u8 {
         var address: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(0) };
@@ -59,7 +66,7 @@ const ReplyServer = struct {
         for (self.replies) |bytes| {
             const conn = self.listener.accept(testIo()) catch return;
             defer conn.close(testIo());
-            readRequest(conn) catch continue;
+            self.readRequest(conn) catch continue;
             var write_buf: [1024]u8 = undefined;
             var writer = conn.writer(testIo(), &write_buf);
             writer.interface.writeAll(bytes) catch continue;
@@ -69,19 +76,22 @@ const ReplyServer = struct {
 
     /// Reads the head and the Content-Length body, so that close() does not
     /// reset a connection with unread data.
-    fn readRequest(conn: net.Stream) !void {
+    fn readRequest(self: *ReplyServer, conn: net.Stream) !void {
+        var head: std.Io.Writer = .fixed(&self.head_buf);
         var read_buf: [4096]u8 = undefined;
         var reader = conn.reader(testIo(), &read_buf);
         var content_length: usize = 0;
         while (true) {
             const line = std.mem.trimEnd(u8, try reader.interface.takeDelimiterInclusive('\n'), "\r\n");
             if (line.len == 0) break;
+            try head.print("{s}\n", .{line});
             const name = "content-length:";
             if (std.ascii.startsWithIgnoreCase(line, name)) {
                 content_length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[name.len..], " "), 10);
             }
         }
         try reader.interface.discardAll(content_length);
+        self.head_len.store(head.end, .release);
     }
 };
 
@@ -117,12 +127,12 @@ test "Consul requests report error statuses" {
     var consul = try testConsul(url);
     defer consul.deinit();
 
+    try testing.expectError(RemoteError.Unauthorized, consul.get("app/key"));
     try testing.expectError(RemoteError.RequestFailed, consul.get("app/key"));
-    try testing.expectError(RemoteError.RequestFailed, consul.get("app/key"));
-    try testing.expectError(RemoteError.RequestFailed, consul.getPrefix("app"));
-    try testing.expectError(RemoteError.RequestFailed, consul.listKeys("app"));
+    try testing.expectError(RemoteError.KeyNotFound, consul.getPrefix("app"));
+    try testing.expectError(RemoteError.KeyNotFound, consul.listKeys("app"));
     try testing.expectError(RemoteError.RequestFailed, consul.put("app/key", "v"));
-    try testing.expectError(RemoteError.RequestFailed, consul.delete("app/key"));
+    try testing.expectError(RemoteError.Unauthorized, consul.delete("app/key"));
 }
 
 test "Consul.get value stays valid until the client is released" {
@@ -218,10 +228,10 @@ test "Etcd requests report error statuses" {
     var etcd = try testEtcd(&.{url});
     defer etcd.deinit();
 
-    try testing.expectError(RemoteError.RequestFailed, etcd.get("app/key"));
+    try testing.expectError(RemoteError.Unauthorized, etcd.get("app/key"));
     try testing.expectError(RemoteError.RequestFailed, etcd.get("app/key"));
     try testing.expectError(RemoteError.RequestFailed, etcd.getPrefix("app"));
-    try testing.expectError(RemoteError.RequestFailed, etcd.put("app/key", "v"));
+    try testing.expectError(RemoteError.Unauthorized, etcd.put("app/key", "v"));
     try testing.expectError(RemoteError.RequestFailed, etcd.delete("app/key"));
 }
 
@@ -245,7 +255,7 @@ test "Etcd values stay valid after the response is released" {
     const value = (try etcd.get("a")).?;
     try testing.expectEqual(null, try etcd.get("missing"));
     try testing.expectEqual(null, try etcd.get("missing"));
-    try testing.expectEqual(null, try etcd.get("a"));
+    try testing.expectError(RemoteError.InvalidResponse, etcd.get("a"));
     try testing.expectEqualStrings("db", value);
 
     var entries = try etcd.getPrefix("a");
@@ -273,4 +283,124 @@ test "Etcd.init releases everything when an allocation fails" {
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Case.run, .{});
+}
+
+test "a compressed response is not taken for the value" {
+    var server: ReplyServer = undefined;
+    const url = try server.start(&.{
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x1f\x8b\x08\x00",
+    });
+    defer server.stop();
+    var consul = try testConsul(url);
+    defer consul.deinit();
+    try testing.expectError(RemoteError.InvalidResponse, consul.get("app/key"));
+    try testing.expect(std.ascii.indexOfIgnoreCase(server.request(), "accept-encoding: identity") != null);
+}
+
+test "an invalid response is not a missing key" {
+    var server: ReplyServer = undefined;
+    const url = try server.start(&.{
+        reply("200 OK", "{\"kvs\":["),
+        reply("200 OK", "{\"kvs\":[{\"key\":\"YQ==\",\"value\":\"*\"}]}"),
+        // etcd leaves an empty value out.
+        reply("200 OK", "{\"kvs\":[{\"key\":\"YQ==\"}]}"),
+        reply("200 OK", "{\"kvs\":[{\"key\":\"YQ==\",\"value\":\"*\"}]}"),
+        reply("200 OK", "{\"kvs\":[{\"key\":\"*\",\"value\":\"ZGI=\"}]}"),
+    });
+    defer server.stop();
+    var etcd = try testEtcd(&.{url});
+    defer etcd.deinit();
+    try testing.expectError(RemoteError.InvalidResponse, etcd.get("a"));
+    try testing.expectError(RemoteError.InvalidResponse, etcd.get("a"));
+    try testing.expectEqualStrings("", (try etcd.get("a")).?);
+    try testing.expectError(RemoteError.InvalidResponse, etcd.getPrefix("a"));
+    try testing.expectError(RemoteError.InvalidResponse, etcd.getPrefix("a"));
+}
+
+test "Consul.getPrefix reports values that cannot be decoded" {
+    var server: ReplyServer = undefined;
+    const url = try server.start(&.{reply("200 OK", "[{\"Key\":\"app/a\",\"Value\":\"*\"}]")});
+    defer server.stop();
+    var consul = try testConsul(url);
+    defer consul.deinit();
+    try testing.expectError(RemoteError.InvalidResponse, consul.getPrefix("app"));
+}
+
+test "Etcd.init needs an endpoint" {
+    try testing.expectError(RemoteError.InvalidConfiguration, testEtcd(&.{}));
+}
+
+/// Listens on 127.0.0.1 and never accepts: the kernel completes connections
+/// until the backlog is full.
+const SilentServer = struct {
+    listener: net.Server,
+    url_buf: [64]u8 = undefined,
+
+    fn start(self: *SilentServer, scheme: []const u8, backlog: u31) ![]const u8 {
+        var address: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(0) };
+        self.* = .{ .listener = try address.listen(testIo(), .{ .kernel_backlog = backlog }) };
+        return std.fmt.bufPrint(&self.url_buf, "{s}://127.0.0.1:{d}", .{ scheme, self.listener.socket.address.getPort() });
+    }
+
+    fn stop(self: *SilentServer) void {
+        self.listener.deinit(testIo());
+    }
+};
+
+fn expectTimeout(url: []const u8) !void {
+    var consul = try Consul.init(testing.allocator, .{ .address = url, .security = loopback_security, .timeout_ms = 200 });
+    defer consul.deinit();
+    try testing.expectError(RemoteError.Timeout, consul.get("app/key"));
+    var etcd = try Etcd.init(testing.allocator, .{ .endpoints = &.{url}, .security = loopback_security, .timeout_ms = 200 });
+    defer etcd.deinit();
+    try testing.expectError(RemoteError.Timeout, etcd.get("app/key"));
+}
+
+test "the timeout covers a response that does not come" {
+    var server: SilentServer = undefined;
+    const url = try server.start("http", 16);
+    defer server.stop();
+    try expectTimeout(url);
+}
+
+test "the timeout covers a TLS handshake that does not end" {
+    var server: SilentServer = undefined;
+    const url = try server.start("https", 16);
+    defer server.stop();
+    try expectTimeout(url);
+}
+
+test "the timeout covers a connection that is not accepted" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var server: SilentServer = undefined;
+    const url = try server.start("http", 0);
+    defer server.stop();
+    // Fills the backlog: Linux drops further connection requests.
+    const first = try server.listener.socket.address.connect(testIo(), .{ .mode = .stream });
+    defer first.close(testIo());
+    try expectTimeout(url);
+}
+
+test "a large value is written while the server reads" {
+    var server: ReplyServer = undefined;
+    const url = try server.start(&.{reply("200 OK", "true")});
+    defer server.stop();
+    var consul = try testConsul(url);
+    defer consul.deinit();
+    const value = try testing.allocator.alloc(u8, 8 << 20);
+    defer testing.allocator.free(value);
+    @memset(value, 'v');
+    try consul.put("app/key", value);
+}
+
+test "the timeout covers a request that is not read" {
+    var server: SilentServer = undefined;
+    const url = try server.start("http", 16);
+    defer server.stop();
+    var consul = try Consul.init(testing.allocator, .{ .address = url, .security = loopback_security, .timeout_ms = 200 });
+    defer consul.deinit();
+    const value = try testing.allocator.alloc(u8, 32 << 20);
+    defer testing.allocator.free(value);
+    @memset(value, 'v');
+    try testing.expectError(RemoteError.Timeout, consul.put("app/key", value));
 }

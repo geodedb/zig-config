@@ -44,6 +44,7 @@ const Allocator = mem.Allocator;
 const SensitiveString = @import("encrypted_secrets.zig").SensitiveString;
 const limits = @import("limits.zig");
 const secret = @import("secret.zig");
+const timeout_io = @import("timeout_io.zig");
 
 const log = std.log.scoped(.remote);
 
@@ -611,18 +612,14 @@ fn isValidKeyChar(c: u8) bool {
 // ============================================================================
 // Socket-Level Timeout Enforcement (SEC-02)
 //
-// Zig 0.15's http.Client.fetch() has no timeout field. We work around this by
-// using the lower-level client.request() API, which exposes the established
-// Connection. We then set SO_RCVTIMEO and SO_SNDTIMEO on the underlying socket
-// before sending the request body or reading the response. This gives us
-// kernel-enforced timeouts on all I/O operations.
-//
-// On timeout, the kernel returns EAGAIN which Zig surfaces as error.WouldBlock
-// or error.ReadFailed. fetchWithTimeout catches these and returns
-// RemoteError.Timeout.
+// std.http.Client has no timeouts. The clients of this file use the `Io` of
+// timeout_io.zig, which limits how long connecting, the TLS handshake, and
+// every read and write may wait.
 // ============================================================================
 
 /// Set SO_RCVTIMEO and SO_SNDTIMEO on a socket to enforce I/O deadlines.
+/// Do not use it on POSIX for a socket that is read through `std.Io`, which
+/// does not expect the error that a timeout causes.
 /// On POSIX: uses timeval (seconds + microseconds).
 /// On Windows: uses DWORD (milliseconds).
 pub fn setSocketTimeout(handle: posix.socket_t, timeout_ms: u32) !void {
@@ -660,10 +657,8 @@ pub fn setSocketTimeout(handle: posix.socket_t, timeout_ms: u32) !void {
 
 /// Perform an HTTP request with socket-level timeout enforcement (SEC-02).
 ///
-/// Replicates the core logic of http.Client.fetch() but injects SO_RCVTIMEO
-/// and SO_SNDTIMEO on the connection socket after the TCP handshake completes,
-/// before any payload is sent or response read. This ensures that slow-read,
-/// slow-write, and unresponsive-server scenarios are bounded by timeout_ms.
+/// Bounds connecting, the TLS handshake and every read and write by timeout_ms
+/// (see timeout_io.zig).
 ///
 /// Returns the response body as an owned slice (caller must free) and the HTTP
 /// status code, or RemoteError on failure.
@@ -677,21 +672,27 @@ fn fetchWithTimeout(
     content_type: ?[]const u8,
     timeout_ms: u32,
 ) RemoteError!FetchResult {
+    timeout_io.begin(timeout_ms);
+
     // Open connection and prepare request headers (TCP + TLS handshake happens here).
     var req = client.request(method, uri, .{
         .redirect_behavior = .not_allowed,
         .headers = .{
             .content_type = if (content_type) |ct| .{ .override = ct } else .default,
+            // The body is used as it is.
+            .accept_encoding = .{ .override = "identity" },
         },
         .extra_headers = extra_headers,
         .keep_alive = true,
-    }) catch return RemoteError.ConnectionFailed;
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => RemoteError.OutOfMemory,
+        else => timeoutOr(RemoteError.ConnectionFailed),
+    };
     defer req.deinit();
+    req.accept_encoding = @splat(false);
+    req.accept_encoding[@intFromEnum(http.ContentEncoding.identity)] = true;
 
-    // SEC-02: Set socket-level timeout on the established connection.
-    // This must happen AFTER request() (which connects) but BEFORE sending
-    // data, so both the send and receive paths are protected.
-    if (timeout_ms > 0) {
+    if (!timeout_io.is_supported and timeout_ms > 0) {
         if (req.connection) |conn| {
             setSocketTimeout(conn.stream_reader.stream.socket.handle, timeout_ms) catch |err| {
                 log.warn("SEC-02: failed to set socket timeout ({d}ms): {} — request will proceed without timeout", .{ timeout_ms, err });
@@ -702,21 +703,20 @@ fn fetchWithTimeout(
     // Send request body.
     if (payload) |p| {
         req.transfer_encoding = .{ .content_length = p.len };
-        var body = req.sendBodyUnflushed(&.{}) catch return RemoteError.RequestFailed;
-        body.writer.writeAll(p) catch return RemoteError.RequestFailed;
-        body.end() catch return RemoteError.RequestFailed;
-        if (req.connection) |conn| conn.flush() catch return RemoteError.RequestFailed;
+        var body = req.sendBodyUnflushed(&.{}) catch return timeoutOr(RemoteError.RequestFailed);
+        body.writer.writeAll(p) catch return timeoutOr(RemoteError.RequestFailed);
+        body.end() catch return timeoutOr(RemoteError.RequestFailed);
+        if (req.connection) |conn| conn.flush() catch return timeoutOr(RemoteError.RequestFailed);
     } else {
-        req.sendBodiless() catch return RemoteError.RequestFailed;
+        req.sendBodiless() catch return timeoutOr(RemoteError.RequestFailed);
     }
 
     // INFO-1: Differentiate receiveHead errors instead of mapping all to Timeout.
-    // ReadFailed is the timeout case (EAGAIN from SO_RCVTIMEO). Connection-closing
-    // and truncation errors indicate connection issues, not timeouts.
+    // Connection-closing and truncation errors indicate connection issues.
     var response = req.receiveHead(&.{}) catch |err| return switch (err) {
-        error.ReadFailed => RemoteError.Timeout,
-        error.HttpConnectionClosing, error.HttpRequestTruncated => RemoteError.ConnectionFailed,
-        else => RemoteError.RequestFailed,
+        error.ReadFailed, error.HttpConnectionClosing, error.HttpRequestTruncated => timeoutOr(RemoteError.ConnectionFailed),
+        error.HttpContentEncodingUnsupported => RemoteError.InvalidResponse,
+        else => timeoutOr(RemoteError.RequestFailed),
     };
 
     // CRIT-1: Read response body with bounded size enforcement (CWE-770).
@@ -731,13 +731,32 @@ fn fetchWithTimeout(
             return RemoteError.ResponseTooLarge;
         },
         error.OutOfMemory => return RemoteError.OutOfMemory,
-        error.ReadFailed => return RemoteError.Timeout,
+        error.ReadFailed => return timeoutOr(RemoteError.ConnectionFailed),
     };
 
     return .{
         .status = response.head.status,
         .body = body,
     };
+}
+
+fn timeoutOr(err: RemoteError) RemoteError {
+    // On Windows, a failed read may be a timeout.
+    if (timeout_io.hasExpired() or (!timeout_io.is_supported and err == RemoteError.ConnectionFailed)) return RemoteError.Timeout;
+    return err;
+}
+
+fn jsonError(err: std.json.ParseError(std.json.Scanner)) RemoteError {
+    return if (err == error.OutOfMemory) RemoteError.OutOfMemory else RemoteError.InvalidResponse;
+}
+
+/// etcd v3 and Consul encode values in base64.
+fn decodeBase64(allocator: Allocator, encoded: []const u8) RemoteError![]u8 {
+    const decoder = std.base64.standard.Decoder;
+    const len = decoder.calcSizeForSlice(encoded) catch return RemoteError.InvalidResponse;
+    const decoded = allocator.alloc(u8, len) catch return RemoteError.OutOfMemory;
+    decoder.decode(decoded, encoded) catch return RemoteError.InvalidResponse;
+    return decoded;
 }
 
 /// Result from fetchWithTimeout.
@@ -783,9 +802,9 @@ pub const EtcdOptions = struct {
     /// etcd endpoints (e.g., "https://localhost:2379")
     /// SECURITY: Defaults to HTTPS. Use SecurityOptions.allow_insecure_http for HTTP.
     endpoints: []const []const u8 = &.{"https://localhost:2379"},
-    /// Request timeout in milliseconds (SEC-02). Enforced via SO_RCVTIMEO and
-    /// SO_SNDTIMEO on the underlying TCP socket. If an individual read or write
-    /// stalls longer than this, the request fails with RemoteError.Timeout.
+    /// Request timeout in milliseconds (SEC-02). If connecting, or an
+    /// individual read or write (also in the TLS handshake), stalls longer
+    /// than this, the request fails with RemoteError.Timeout.
     /// Set to 0 to disable (not recommended for production).
     timeout_ms: u32 = 5000,
     /// Username for authentication (optional)
@@ -811,6 +830,7 @@ pub const Etcd = struct {
     cached_uris: []std.Uri,
 
     pub fn init(allocator: Allocator, options: EtcdOptions) RemoteError!Etcd {
+        if (options.endpoints.len == 0) return RemoteError.InvalidConfiguration;
         // Security: Validate all endpoint URLs at init time (#100)
         // This prevents per-request validation overhead and fails fast
         for (options.endpoints) |endpoint| {
@@ -851,7 +871,7 @@ pub const Etcd = struct {
         return .{
             .allocator = allocator,
             .options = options,
-            .client = http.Client{ .allocator = allocator, .io = std.Io.Threaded.global_single_threaded.io() },
+            .client = http.Client{ .allocator = allocator, .io = timeout_io.io() },
             .arena = std.heap.ArenaAllocator.init(allocator),
             .cached_auth_header = auth_header,
             .cached_uris = cached_uris,
@@ -909,7 +929,7 @@ pub const Etcd = struct {
         defer if (body_is_heap) self.allocator.free(body);
 
         // Make HTTP request
-        const response = self.makeRequest(uri, body) catch return RemoteError.RequestFailed;
+        const response = try self.makeRequest(uri, body);
         // ADV-03: Zero response before freeing -- may contain secrets (CWE-226)
         defer {
             secret.secureZero(response);
@@ -952,7 +972,7 @@ pub const Etcd = struct {
         const body_is_heap = body.ptr != &body_buf;
         defer if (body_is_heap) self.allocator.free(body);
 
-        const response = self.makeRequest(uri, body) catch return RemoteError.RequestFailed;
+        const response = try self.makeRequest(uri, body);
         // ADV-03: Zero response before freeing -- may contain secrets (CWE-226)
         defer {
             secret.secureZero(response);
@@ -987,7 +1007,7 @@ pub const Etcd = struct {
         const body_is_heap = body.ptr != &body_buf;
         defer if (body_is_heap) self.allocator.free(body);
 
-        const response = self.makeRequest(uri, body) catch return RemoteError.RequestFailed;
+        const response = try self.makeRequest(uri, body);
         // ADV-03: Zero response before freeing -- may contain secrets (CWE-226)
         defer {
             secret.secureZero(response);
@@ -1048,7 +1068,7 @@ pub const Etcd = struct {
         const body_is_heap = body.ptr != &body_buf;
         defer if (body_is_heap) self.allocator.free(body);
 
-        const response = self.makeRequest(uri, body) catch return RemoteError.RequestFailed;
+        const response = try self.makeRequest(uri, body);
         // ADV-03: Zero response before freeing -- may contain secrets (CWE-226)
         defer {
             secret.secureZero(response);
@@ -1060,8 +1080,8 @@ pub const Etcd = struct {
 
     /// PERF-37: Accepts a pre-parsed std.Uri instead of a URL string.
     /// PERF-33: Uses cached_auth_header instead of rebuilding per request.
-    /// SEC-02: Enforces timeout_ms via SO_RCVTIMEO/SO_SNDTIMEO.
-    fn makeRequest(self: *Etcd, uri: std.Uri, body: []const u8) ![]u8 {
+    /// SEC-02: Enforces timeout_ms.
+    fn makeRequest(self: *Etcd, uri: std.Uri, body: []const u8) RemoteError![]u8 {
         // Build extra headers (User-Agent + optional Authorization)
         var extra_headers_buf: [2]http.Header = undefined;
         var extra_headers_len: usize = 0;
@@ -1084,7 +1104,7 @@ pub const Etcd = struct {
         }
 
         // SEC-02: Use fetchWithTimeout to enforce socket-level I/O deadline.
-        const result = fetchWithTimeout(
+        const result = try fetchWithTimeout(
             &self.client,
             self.allocator,
             uri,
@@ -1093,12 +1113,7 @@ pub const Etcd = struct {
             extra_headers_buf[0..extra_headers_len],
             "application/json",
             self.options.timeout_ms,
-        ) catch |err| return switch (err) {
-            RemoteError.Timeout => error.Timeout,
-            RemoteError.ConnectionFailed => error.ConnectionFailed,
-            RemoteError.ResponseTooLarge => error.ResponseTooLarge,
-            else => error.RequestFailed,
-        };
+        );
         errdefer {
             // INFO-3 audit: general HTTP response body (may contain config values, not credentials)
             secret.secureZero(result.body);
@@ -1111,9 +1126,9 @@ pub const Etcd = struct {
         if (status_int >= 400) {
             // The errdefer above zeroes and frees the body.
             if (status_int == 401 or status_int == 403) {
-                return error.Unauthorized;
+                return RemoteError.Unauthorized;
             }
-            return error.RequestFailed;
+            return RemoteError.RequestFailed;
         }
 
         // CRIT-1: Response size limit is now enforced inline during streaming
@@ -1124,24 +1139,14 @@ pub const Etcd = struct {
 
     /// Parse a single-key etcd v3 range response using std.json (NEW-02, GAP-0038).
     /// Returns the decoded value of the first KV entry, or null if no kvs present.
-    fn parseEtcdResponse(self: *Etcd, response: []const u8) ?[]const u8 {
+    fn parseEtcdResponse(self: *Etcd, response: []const u8) RemoteError!?[]const u8 {
         const parsed = std.json.parseFromSliceLeaky(EtcdRangeResponse, self.arena.allocator(), response, .{
             .ignore_unknown_fields = true,
-        }) catch return null;
+        }) catch |err| return jsonError(err);
 
         const kvs = parsed.kvs orelse return null;
         if (kvs.len == 0) return null;
-
-        const encoded_value = kvs[0].value;
-        if (encoded_value.len == 0) return null;
-
-        // Decode base64 value (etcd v3 encodes values in base64)
-        const decoder = std.base64.standard;
-        const decoded_len = decoder.Decoder.calcSizeForSlice(encoded_value) catch return null;
-        const decoded = self.arena.allocator().alloc(u8, decoded_len) catch return null;
-        _ = decoder.Decoder.decode(decoded, encoded_value) catch return null;
-
-        return decoded;
+        return try decodeBase64(self.arena.allocator(), kvs[0].value);
     }
 
     /// Parse an etcd v3 range response with multiple KV entries using std.json (NEW-06, GAP-0038).
@@ -1152,22 +1157,15 @@ pub const Etcd = struct {
 
         const parsed = std.json.parseFromSliceLeaky(EtcdRangeResponse, self.arena.allocator(), response, .{
             .ignore_unknown_fields = true,
-        }) catch return RemoteError.InvalidResponse;
+        }) catch |err| return jsonError(err);
 
         const kvs = parsed.kvs orelse return result_map;
         // INFO-5: Pre-allocate capacity since KV entry count is known
         result_map.ensureTotalCapacity(@intCast(kvs.len)) catch return RemoteError.OutOfMemory;
 
-        const decoder = std.base64.standard;
         for (kvs) |kv| {
-            const key_decoded_len = decoder.Decoder.calcSizeForSlice(kv.key) catch continue;
-            const decoded_key = self.arena.allocator().alloc(u8, key_decoded_len) catch return RemoteError.OutOfMemory;
-            _ = decoder.Decoder.decode(decoded_key, kv.key) catch continue;
-
-            const value_decoded_len = decoder.Decoder.calcSizeForSlice(kv.value) catch continue;
-            const decoded_value = self.arena.allocator().alloc(u8, value_decoded_len) catch return RemoteError.OutOfMemory;
-            _ = decoder.Decoder.decode(decoded_value, kv.value) catch continue;
-
+            const decoded_key = try decodeBase64(self.arena.allocator(), kv.key);
+            const decoded_value = try decodeBase64(self.arena.allocator(), kv.value);
             result_map.put(decoded_key, decoded_value) catch return RemoteError.OutOfMemory;
         }
 
@@ -1189,9 +1187,9 @@ pub const ConsulOptions = struct {
     /// ACL token (optional)
     /// Security: Uses SensitiveString to prevent accidental credential logging (#59)
     token: ?SensitiveString = null,
-    /// Request timeout in milliseconds (SEC-02). Enforced via SO_RCVTIMEO and
-    /// SO_SNDTIMEO on the underlying TCP socket. If an individual read or write
-    /// stalls longer than this, the request fails with RemoteError.Timeout.
+    /// Request timeout in milliseconds (SEC-02). If connecting, or an
+    /// individual read or write (also in the TLS handshake), stalls longer
+    /// than this, the request fails with RemoteError.Timeout.
     /// Set to 0 to disable (not recommended for production).
     timeout_ms: u32 = 5000,
     /// Security options (TLS, SSRF protection)
@@ -1228,7 +1226,7 @@ pub const Consul = struct {
         return .{
             .allocator = allocator,
             .options = options,
-            .client = http.Client{ .allocator = allocator, .io = std.Io.Threaded.global_single_threaded.io() },
+            .client = http.Client{ .allocator = allocator, .io = timeout_io.io() },
             .arena = std.heap.ArenaAllocator.init(allocator),
             .cached_uri = cached_uri,
         };
@@ -1284,8 +1282,8 @@ pub const Consul = struct {
         uri.query = .{ .raw = "raw" };
 
         const response = self.makeGetRequest(uri) catch |err| {
-            if (err == error.NotFound) return null;
-            return RemoteError.RequestFailed;
+            if (err == RemoteError.KeyNotFound) return null;
+            return err;
         };
         // ADV-03/Q-NEW-12: Zero and free the heap response on every exit path,
         // including the arena-dupe OOM path below (previously leaked). Mirrors
@@ -1315,7 +1313,7 @@ pub const Consul = struct {
         uri.path = .{ .raw = cp.path };
         uri.query = null;
 
-        const response = self.makePutRequest(uri, value) catch return RemoteError.RequestFailed;
+        const response = try self.makePutRequest(uri, value);
         // ADV-03: Zero response before freeing -- may contain secrets (CWE-226)
         defer {
             secret.secureZero(response);
@@ -1339,7 +1337,7 @@ pub const Consul = struct {
         uri.path = .{ .raw = cp.path };
         uri.query = null;
 
-        const response = self.makeDeleteRequest(uri) catch return RemoteError.RequestFailed;
+        const response = try self.makeDeleteRequest(uri);
         // ADV-03: Zero response before freeing -- may contain secrets (CWE-226)
         defer {
             secret.secureZero(response);
@@ -1365,7 +1363,7 @@ pub const Consul = struct {
         uri.path = .{ .raw = cp.path };
         uri.query = .{ .raw = "recurse" };
 
-        const response = self.makeGetRequest(uri) catch return RemoteError.RequestFailed;
+        const response = try self.makeGetRequest(uri);
         // ADV-03: Zero response before freeing -- may contain secrets (CWE-226)
         defer {
             secret.secureZero(response);
@@ -1394,7 +1392,7 @@ pub const Consul = struct {
         uri.path = .{ .raw = cp.path };
         uri.query = .{ .raw = "keys" };
 
-        const response = self.makeGetRequest(uri) catch return RemoteError.RequestFailed;
+        const response = try self.makeGetRequest(uri);
         // ADV-03: Zero response before freeing -- may contain secrets (CWE-226)
         defer {
             secret.secureZero(response);
@@ -1409,8 +1407,8 @@ pub const Consul = struct {
     /// request, validates the HTTP status code (SEC-01), enforces the response
     /// size limit (GAP-0034), and returns the owned response body.
     /// PERF-37: Accepts a pre-constructed std.Uri instead of a URL string.
-    /// SEC-02: Enforces timeout_ms via SO_RCVTIMEO/SO_SNDTIMEO.
-    fn makeRequest(self: *Consul, method: http.Method, uri: std.Uri, body: ?[]const u8) ![]u8 {
+    /// SEC-02: Enforces timeout_ms.
+    fn makeRequest(self: *Consul, method: http.Method, uri: std.Uri, body: ?[]const u8) RemoteError![]u8 {
         // Build extra headers for security
         var extra_headers_buf: [2]http.Header = undefined;
         var extra_headers_len: usize = 0;
@@ -1434,7 +1432,7 @@ pub const Consul = struct {
         }
 
         // SEC-02: Use fetchWithTimeout to enforce socket-level I/O deadline.
-        const result = fetchWithTimeout(
+        const result = try fetchWithTimeout(
             &self.client,
             self.allocator,
             uri,
@@ -1443,12 +1441,7 @@ pub const Consul = struct {
             extra_headers_buf[0..extra_headers_len],
             null,
             self.options.timeout_ms,
-        ) catch |err| return switch (err) {
-            RemoteError.Timeout => error.Timeout,
-            RemoteError.ConnectionFailed => error.ConnectionFailed,
-            RemoteError.ResponseTooLarge => error.ResponseTooLarge,
-            else => error.RequestFailed,
-        };
+        );
         errdefer {
             // INFO-3 audit: general HTTP response body (may contain config values, not credentials)
             secret.secureZero(result.body);
@@ -1457,7 +1450,7 @@ pub const Consul = struct {
 
         if (result.status == .not_found) {
             // The errdefer above zeroes and frees the body.
-            return error.NotFound;
+            return RemoteError.KeyNotFound;
         }
 
         // Security: Check HTTP status code before parsing response (SEC-01)
@@ -1466,9 +1459,9 @@ pub const Consul = struct {
         if (status_int >= 400) {
             // The errdefer above zeroes and frees the body.
             if (status_int == 401 or status_int == 403) {
-                return error.Unauthorized;
+                return RemoteError.Unauthorized;
             }
-            return error.RequestFailed;
+            return RemoteError.RequestFailed;
         }
 
         // CRIT-1: Response size limit is now enforced inline during streaming
@@ -1477,18 +1470,18 @@ pub const Consul = struct {
         return result.body;
     }
 
-    /// Thin wrapper: GET request without body. Returns error.NotFound for 404.
-    fn makeGetRequest(self: *Consul, uri: std.Uri) ![]u8 {
+    /// Thin wrapper: GET request without body. Returns KeyNotFound for 404.
+    fn makeGetRequest(self: *Consul, uri: std.Uri) RemoteError![]u8 {
         return self.makeRequest(.GET, uri, null);
     }
 
     /// Thin wrapper: PUT request with body.
-    fn makePutRequest(self: *Consul, uri: std.Uri, body: []const u8) ![]u8 {
+    fn makePutRequest(self: *Consul, uri: std.Uri, body: []const u8) RemoteError![]u8 {
         return self.makeRequest(.PUT, uri, body);
     }
 
     /// Thin wrapper: DELETE request without body.
-    fn makeDeleteRequest(self: *Consul, uri: std.Uri) ![]u8 {
+    fn makeDeleteRequest(self: *Consul, uri: std.Uri) RemoteError![]u8 {
         return self.makeRequest(.DELETE, uri, null);
     }
 
@@ -1501,11 +1494,10 @@ pub const Consul = struct {
 
         const entries = std.json.parseFromSliceLeaky([]const ConsulKVEntry, self.arena.allocator(), response, .{
             .ignore_unknown_fields = true,
-        }) catch return RemoteError.InvalidResponse;
+        }) catch |err| return jsonError(err);
         // INFO-5: Pre-allocate capacity since entry count is known
         result_map.ensureTotalCapacity(@intCast(entries.len)) catch return RemoteError.OutOfMemory;
 
-        const decoder = std.base64.standard;
         for (entries) |entry| {
             const owned_key = self.arena.allocator().dupe(u8, entry.Key) catch return RemoteError.OutOfMemory;
 
@@ -1516,10 +1508,7 @@ pub const Consul = struct {
                 continue;
             };
 
-            const decoded_len = decoder.Decoder.calcSizeForSlice(encoded_value) catch continue;
-            const decoded_value = self.arena.allocator().alloc(u8, decoded_len) catch return RemoteError.OutOfMemory;
-            _ = decoder.Decoder.decode(decoded_value, encoded_value) catch continue;
-
+            const decoded_value = try decodeBase64(self.arena.allocator(), encoded_value);
             result_map.put(owned_key, decoded_value) catch return RemoteError.OutOfMemory;
         }
 
@@ -1534,7 +1523,7 @@ pub const Consul = struct {
         const keys_parsed = std.json.parseFromSliceLeaky([]const []const u8, self.arena.allocator(), response, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
-        }) catch return RemoteError.InvalidResponse;
+        }) catch |err| return jsonError(err);
 
         // T-03: The strings are in the arena, so no redundant dupe needed.
         // Just copy the slice pointers into a caller-owned array.
