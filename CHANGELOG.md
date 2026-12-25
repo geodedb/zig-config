@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AsyncLoader` and `loadParallel` return an error for files that cannot be read or parsed and for invalid values (`AsyncLoader.on_invalid = .warn` goes on without them); missing files are still allowed. `AsyncLoader` uses the format given to `addFile` and no longer reads files in the working directory that were not added (SONNY-8461).
 - `ConfigReloader` loads a changed file into a new configuration and uses it only if it is complete and valid. `init` takes the options for `load`, readers use `acquire` and `release`, and the callback gets the new configuration (SONNY-8461).
 - `Etcd` and `Consul` return what went wrong (`Timeout`, `ConnectionFailed`, `Unauthorized`, `ResponseTooLarge`, `OutOfMemory`) instead of `RequestFailed`, `InvalidResponse` for responses that cannot be decoded instead of null or fewer entries, and `KeyNotFound` when Consul has no key with a prefix. `Etcd.get` returns an empty value as such, not as null, and `Etcd.init` needs an endpoint (SONNY-8461).
+- A version in a secret reference selects that version of a Vault secret; it must be a number. For other providers, which have no versions, it is `InvalidConfiguration`. Before, versions were ignored (SONNY-8461).
+- The error output of a provider command is logged at debug level (SONNY-8461).
 - `loadDotenv` and `loadAndApplyDotenv` return an error for a file that exists but cannot be read, and `PathTraversalDetected` for a path with `..` (SONNY-8461).
 - `Loader`: a path with `..` gives `PathTraversalDetected` instead of `FileNotFound` (SONNY-8461).
 - `parseBool` accepts any case and returns `InvalidValue` for everything that is not a boolean (SONNY-8461).
@@ -39,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FormatRegistry.parseFile` applies the path rules of `parseFile` to registered formats, too (SONNY-8461).
 - `Etcd` and `Consul` ask for uncompressed responses and refuse others (SONNY-8461).
 - `timeout_ms` of `Etcd` and `Consul` also covers connecting (on Linux) and the TLS handshake, and a timeout is reported as `Timeout` in all build modes (SONNY-8461).
+- Provider commands end in time also when they write too much or close their output, and relative directories in `PATH` are skipped (SONNY-8461).
 - Repeated variables in `.env` files and failed allocations while they are read no longer leak memory (SONNY-8461).
 - `Loader` limits the nesting of values to 128 levels in all formats (SONNY-8461).
 

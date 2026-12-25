@@ -773,3 +773,46 @@ test "execCommand: stress close/read interleaving stays correct (F-01, CWE-362)"
         };
     }
 }
+
+fn expectCommandError(expected: SecretError, script: []const u8, timeout_ms: u32) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var manager = SecretManager.init(std.testing.allocator);
+    try std.testing.expectError(expected, manager.execCommandTestHook(&.{ "/bin/sh", "-c", script }, timeout_ms));
+}
+
+test "a command with too much output ends at once" {
+    try expectCommandError(SecretError.IoError, "head -c 3000000 /dev/zero; exec sleep 1000", 600_000);
+}
+
+test "a command that closes its output is still stopped in time" {
+    try expectCommandError(SecretError.Timeout, "exec 1>&-; exec sleep 1000", 300);
+}
+
+test "a command that closes all output is still stopped in time" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try expectCommandError(SecretError.Timeout, "exec 1>&- 2>&-; exec sleep 1000", 300);
+}
+
+test "only Vault has versions of a secret" {
+    var file = try @import("loader_test.zig").TmpFile.init("password", "old");
+    defer file.deinit();
+    var manager = SecretManager.init(std.testing.allocator);
+    defer manager.allowEnvProvider(false);
+    manager.allowEnvProvider(true);
+    const path = file.path("password");
+    try std.testing.expectError(SecretError.InvalidConfiguration, manager.loadSecret(.{ .provider = .file, .path = path, .version = "3" }));
+    try std.testing.expectError(SecretError.InvalidConfiguration, manager.loadSecret(.{ .provider = .env, .path = "PATH", .version = "3" }));
+    manager.configureOnePassword(.{});
+    try std.testing.expectError(SecretError.InvalidConfiguration, manager.loadSecret(.{ .provider = .onepassword, .path = "a", .version = "3" }));
+    const value = try manager.loadSecret(.{ .provider = .file, .path = path });
+    defer manager.freeSecret(value);
+    try std.testing.expectEqualStrings("old", value);
+}
+
+test "the version of a Vault secret must be a number" {
+    var manager = SecretManager.init(std.testing.allocator);
+    manager.configureVault(.{});
+    for ([_][]const u8{ "", "latest", "-1", "3 -field=x" }) |version| {
+        try std.testing.expectError(SecretError.InvalidInputCharacters, manager.loadSecret(.{ .provider = .vault, .path = "app", .version = version }));
+    }
+}

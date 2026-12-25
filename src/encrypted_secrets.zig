@@ -231,7 +231,7 @@ fn findExecutableInPath(allocator: Allocator, name: []const u8) ?[]u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
     var it = mem.splitScalar(u8, path_env, std.Io.Dir.path.delimiter);
     while (it.next()) |dir| {
-        if (dir.len == 0) continue;
+        if (!std.Io.Dir.path.isAbsolute(dir)) continue;
         const full = std.Io.Dir.path.join(allocator, &.{ dir, name }) catch continue;
         if (std.Io.Dir.accessAbsolute(io, full, .{})) {
             return full;
@@ -494,12 +494,16 @@ pub const SecretManager = struct {
     /// The env:// provider returns `InvalidConfiguration` unless
     /// `allow_env_provider` has been explicitly set to true via
     /// `allowEnvProvider(true)`. See CWE-214 / #84.
+    ///
+    /// Only Vault has versions; for other providers a reference with a version
+    /// is `InvalidConfiguration`.
     pub fn loadSecret(self: *Self, ref: SecretRef) SecretError![]u8 {
+        if (ref.version != null and ref.provider != .vault) return SecretError.InvalidConfiguration;
         return switch (ref.provider) {
             .file => self.loadFromFile(ref.path),
             .encrypted_file => self.loadFromEncryptedFile(ref.path),
             .aws_kms => self.loadFromKms(ref.path),
-            .vault => self.loadFromVault(ref.path, ref.field),
+            .vault => self.loadFromVault(ref.path, ref.field, ref.version),
             .onepassword => self.loadFromOnePassword(ref.path, ref.field),
             .env => if (self.allow_env_provider) self.loadFromEnv(ref.path) else SecretError.InvalidConfiguration,
         };
@@ -512,12 +516,12 @@ pub const SecretManager = struct {
         const content = secret.readFromFile(path, self.allocator) catch {
             return SecretError.SecretNotFound;
         };
-        const mutable = self.allocator.dupe(u8, content) catch {
+        defer {
+            // The memory is from our allocator, so it is writable.
+            secret.secureZero(@constCast(content));
             self.allocator.free(content);
-            return SecretError.OutOfMemory;
-        };
-        self.allocator.free(content);
-        return mutable;
+        }
+        return self.allocator.dupe(u8, content) catch return SecretError.OutOfMemory;
     }
 
     /// Load from encrypted file
@@ -550,7 +554,7 @@ pub const SecretManager = struct {
 
     /// Load from HashiCorp Vault
     /// Security: Validates path and path_prefix to prevent injection (CWE-78, #67)
-    fn loadFromVault(self: *Self, path: []const u8, field: ?[]const u8) SecretError![]u8 {
+    fn loadFromVault(self: *Self, path: []const u8, field: ?[]const u8, version: ?[]const u8) SecretError![]u8 {
         const config = self.vault_config orelse return SecretError.ProviderNotConfigured;
 
         // Security: Validate inputs BEFORE resolving provider path to ensure
@@ -567,6 +571,13 @@ pub const SecretManager = struct {
             }
         }
 
+        if (version) |v| {
+            if (v.len == 0) return SecretError.InvalidInputCharacters;
+            for (v) |c| {
+                if (!std.ascii.isDigit(c)) return SecretError.InvalidInputCharacters;
+            }
+        }
+
         const vault_path = try resolveVaultPath(self.allocator, config.vault_path);
         defer self.allocator.free(vault_path);
 
@@ -578,6 +589,9 @@ pub const SecretManager = struct {
         args.append(self.allocator, "kv") catch return SecretError.OutOfMemory;
         args.append(self.allocator, "get") catch return SecretError.OutOfMemory;
         args.append(self.allocator, "-format=json") catch return SecretError.OutOfMemory;
+        const version_arg = if (version) |v| std.fmt.allocPrint(self.allocator, "-version={s}", .{v}) catch return SecretError.OutOfMemory else "";
+        defer self.allocator.free(version_arg);
+        if (version != null) args.append(self.allocator, version_arg) catch return SecretError.OutOfMemory;
 
         const full_path = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{
             config.path_prefix,
@@ -796,6 +810,24 @@ pub const SecretManager = struct {
         }
     };
 
+    /// Only before the child is reaped: then its id may belong to others.
+    fn killGroup(pgid: ?std.posix.pid_t) void {
+        std.posix.kill(-(pgid orelse return), .KILL) catch {};
+    }
+
+    /// Waits until the child has exited, without reaping it. Other systems
+    /// than Linux go on at once.
+    fn awaitExit(pid: ?std.posix.pid_t) void {
+        if (builtin.os.tag != .linux) return;
+        const linux = std.os.linux;
+        const id = pid orelse return;
+        while (true) {
+            var info: linux.siginfo_t = undefined;
+            const rc = linux.waitid(.PID, id, &info, linux.W.EXITED | linux.W.NOWAIT, null);
+            if (linux.errno(rc) != .INTR) return;
+        }
+    }
+
     /// Execute a command and return its output
     fn execCommand(
         self: *Self,
@@ -927,9 +959,7 @@ pub const SecretManager = struct {
                         // best-effort; the child is still reaped by the main
                         // thread's `child.wait`, which never blocks because the
                         // process is already dead.
-                        if (ctx.child_pgid) |pgid| {
-                            std.posix.kill(-pgid, .KILL) catch {};
-                        }
+                        killGroup(ctx.child_pgid);
                         return;
                     }
                 }
@@ -949,21 +979,29 @@ pub const SecretManager = struct {
             // the child exits (futexWake) and otherwise fires once at the
             // timeout to bound a hang. Thread-pool would impose submission
             // overhead on a one-off blocking wait — not worth it.
-            watchdog = std.Thread.spawn(.{}, TimeoutCtx.run, .{&timeout_ctx}) catch null;
+            watchdog = std.Thread.spawn(.{}, TimeoutCtx.run, .{&timeout_ctx}) catch blk: {
+                // Without it, nothing would end a command that hangs.
+                killGroup(child_pgid);
+                timed_out.store(true, .release);
+                break :blk null;
+            };
         }
 
-        // Quiesce the reader/watchdog threads: signal completion (so the
-        // watchdog wakes immediately instead of sleeping out the timeout --
-        // Q-NEW-04) and JOIN both threads. This MUST run before any path closes
+        // Quiesce the reader/watchdog threads: JOIN the stderr drainer, wait
+        // for the child to exit, then signal completion (so the watchdog wakes
+        // immediately instead of sleeping out the timeout -- Q-NEW-04) and
+        // JOIN the watchdog. Until then the timeout applies, as a child can
+        // close its output and still run. This MUST run before any path closes
         // the child's descriptors (i.e. before `child.wait`/the reap), so that
         // no thread is mid-`read()` on an fd that another thread closes (F-01).
         // Both reader threads always reach EOF first: the child exiting closes
         // the pipe write-ends on success/normal exit, and the watchdog's
         // SIGKILL closes them on timeout -- so this join never deadlocks.
         const quiesceReaders = struct {
-            fn run(io: std.Io, d: *std.atomic.Value(DoneFlag), wd: ?std.Thread, st: ?std.Thread) void {
-                signalDone(io, d);
+            fn run(io: std.Io, d: *std.atomic.Value(DoneFlag), wd: ?std.Thread, st: ?std.Thread, pid: ?std.posix.pid_t) void {
                 if (st) |t| t.join();
+                awaitExit(pid);
+                signalDone(io, d);
                 if (wd) |t| t.join();
             }
         }.run;
@@ -976,9 +1014,12 @@ pub const SecretManager = struct {
             var read_buf: [4096]u8 = undefined;
             var reader = stdout_file.readerStreaming(eio, &read_buf);
             stdout_data = reader.interface.allocRemaining(self.allocator, std.Io.Limit.limited(1024 * 1024)) catch {
+                // Nobody reads stdout any more (too much output, no memory), so
+                // the child may never end by itself.
+                killGroup(child_pgid);
                 // Join readers BEFORE reaping so the reap's fd close cannot race
                 // an active read. The drainer has EOF'd (child exit / SIGKILL).
-                quiesceReaders(eio, &done, watchdog, stderr_thread);
+                quiesceReaders(eio, &done, watchdog, stderr_thread, child_pgid);
                 // Reap (closes the pipes) so we don't leak the child; the term
                 // is irrelevant on this read-failure path.
                 if (child.wait(eio)) |_| {} else |_| {}
@@ -991,7 +1032,7 @@ pub const SecretManager = struct {
         // closed (only `child.wait` below closes them). This ordering is the
         // F-01 fix: close-after-join, single reaper, no fd touched under a
         // reader.
-        quiesceReaders(eio, &done, watchdog, stderr_thread);
+        quiesceReaders(eio, &done, watchdog, stderr_thread, child_pgid);
 
         // Single reaper (main thread): `child.wait` reaps the child and closes
         // its stdout/stderr pipes. Safe now that both readers are joined. On
@@ -1007,17 +1048,19 @@ pub const SecretManager = struct {
         }
 
         handleTermination(term) catch |err| {
-            // Surface a bounded, non-secret prefix of the provider's stderr to
-            // aid debugging of failed secret loads. The full buffer is
+            // Surface a bounded prefix of the provider's stderr to aid
+            // debugging of failed secret loads. The full buffer is
             // secureZero'd by the defer above.
             if (stderr_ctx) |sctx| {
                 if (sctx.data.len > 0) {
                     const diag = mem.trimEnd(u8, sctx.data[0..@min(sctx.data.len, MAX_STDERR_LOG_BYTES)], "\n\r");
                     if (diag.len > 0) {
-                        log.warn("provider command failed (argv[0]={s}): {s}", .{ args[0], diag });
+                        // It may repeat what the command was given.
+                        log.debug("provider command failed (argv[0]={s}): {s}", .{ args[0], diag });
                     }
                 }
             }
+            log.warn("provider command failed (argv[0]={s}); its error output is logged at debug level", .{args[0]});
             return err;
         };
 
