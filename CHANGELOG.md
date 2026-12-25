@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Loader` applies the documented precedence in any order of loading: override, flags, environment, `.env` (new `Source.dotenv`), project file and `config_path`, user, system. `config_path` had the precedence of a flag before and now yields to the environment and `.env` (SONNY-8461).
 - All functions that read configuration files (`Loader`, `AsyncLoader`, `loadParallel`, `parallelFileLoad`, `parseFile` of every format, `.env`) follow symbolic links, and `Watcher` sees changes of the file behind a link; files that are written and secrets still must not be links (SONNY-8461).
 - `AsyncLoader` and `loadParallel` return an error for files that cannot be read or parsed and for invalid values (`AsyncLoader.on_invalid = .warn` goes on without them); missing files are still allowed. `AsyncLoader` uses the format given to `addFile` and no longer reads files in the working directory that were not added (SONNY-8461).
+- `ConfigReloader` loads a changed file into a new configuration and uses it only if it is complete and valid. `init` takes the options for `load`, readers use `acquire` and `release`, and the callback gets the new configuration (SONNY-8461).
 - `loadDotenv` and `loadAndApplyDotenv` return an error for a file that exists but cannot be read, and `PathTraversalDetected` for a path with `..` (SONNY-8461).
 - `Loader`: a path with `..` gives `PathTraversalDetected` instead of `FileNotFound` (SONNY-8461).
 - `parseBool` accepts any case and returns `InvalidValue` for everything that is not a boolean (SONNY-8461).
@@ -24,12 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `Loader` sets enum fields by name; `null` empties an optional field; integers may be written as `0x`, `0o` and `0b` (SONNY-8461).
+- `ConfigReloader.reload` and `setValidator`, `Loader.cloneSettings` (SONNY-8461).
 - `LoadOptions.use_cwd`: whether to read the working directory (SONNY-8461).
 
 ### Fixed
 
 - Ownership of response bodies, listed keys, temp files and watchers on all paths (SONNY-8461).
-- `Watcher.start` can be called again after it failed (SONNY-8461).
+- `Watcher.start` can be called again after it failed, and a callback can call `Watcher.stop` (SONNY-8461).
 - Parallel functions process every item, also when the pool takes only a part (SONNY-8461).
 - `parallelValidate` checks `pattern` and `range` rules (parameter `min..max`); a rule with a missing or malformed parameter makes the field invalid (SONNY-8461).
 - Aliases, environment bindings, the prefix of `automaticEnv` and the key delimiter stay valid after `Loader.reset`, and the loader copies the keys it is given (SONNY-8461).

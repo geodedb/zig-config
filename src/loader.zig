@@ -241,6 +241,37 @@ pub fn Loader(comptime T: type) type {
             // settings and stay (their strings are in `settings_arena`).
         }
 
+        /// A new loader with the same settings: aliases, bindings, search
+        /// paths, and what `set`, `setDefault` and flags have set. Values
+        /// from files and the environment are not copied.
+        pub fn cloneSettings(self: *const Self, allocator: Allocator) LoadError!Self {
+            var copy = Self.init(allocator);
+            errdefer copy.deinit();
+            copy.case_insensitive = self.case_insensitive;
+            copy.on_invalid = self.on_invalid;
+            copy.env_key_replacer = self.env_key_replacer;
+
+            var aliases = self.aliases.iterator();
+            while (aliases.next()) |entry| try copy.registerAlias(entry.key_ptr.*, entry.value_ptr.*);
+            var bindings = self.env_bindings.iterator();
+            while (bindings.next()) |entry| try copy.bindEnv(entry.key_ptr.*, entry.value_ptr.*);
+            if (self.automatic_env_enabled) try copy.automaticEnv(self.automatic_env_prefix);
+            try copy.setKeyDelimiter(self.key_delimiter);
+            for (self.search_paths.items) |path| try copy.addConfigPath(path);
+            if (self.config_name) |name| try copy.setConfigName(name);
+
+            var defaults = self.runtime_defaults.iterator();
+            while (defaults.next()) |entry| try copy.setDefault(entry.key_ptr.*, entry.value_ptr.*);
+            var overrides = self.overrides.iterator();
+            while (overrides.next()) |entry| try copy.set(entry.key_ptr.*, entry.value_ptr.*);
+            var values = self.tracker.values.iterator();
+            while (values.next()) |entry| {
+                const value = entry.value_ptr;
+                if (value.source == .flag) try copy.setField(entry.key_ptr.*, value.value, .flag, value.source_path orelse "");
+            }
+            return copy;
+        }
+
         // =====================================================================
         // Viper-like Value Management
         // =====================================================================

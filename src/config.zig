@@ -1025,6 +1025,7 @@ test {
     _ = parallel;
     _ = @import("integration_test.zig");
     _ = @import("config_files_test.zig");
+    _ = @import("watch_test.zig");
 }
 
 test "FormatRegistry custom decoder" {

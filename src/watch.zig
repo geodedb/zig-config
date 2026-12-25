@@ -150,6 +150,8 @@ const WatchedFile = struct {
 ///   joining the poll thread, so they cannot deadlock against an in-flight
 ///   `checkForChanges` (the loop releases the lock before re-checking the
 ///   `running` flag and sleeping).
+/// - A callback may call `stop`; the thread then ends after the callback.
+///   It must not call `start` or `deinit`.
 pub const Watcher = struct {
     allocator: Allocator,
     options: WatchOptions,
@@ -159,6 +161,8 @@ pub const Watcher = struct {
     watches_mutex: Mutex,
     running: std.atomic.Value(bool),
     thread: ?Thread,
+    /// Id of the background thread, 0 before it runs
+    thread_id: std.atomic.Value(Thread.Id) = .init(0),
     /// Arena for path storage
     arena: std.heap.ArenaAllocator,
     /// Set by `watchFile`: `deinit` also frees the watcher itself.
@@ -252,6 +256,10 @@ pub const Watcher = struct {
             return WatchError.WatcherAlreadyRunning;
         }
 
+        // A callback may have stopped the last thread, which nobody has
+        // waited for.
+        self.join();
+
         self.running.store(true, .release);
         errdefer self.running.store(false, .release);
         self.thread = try Thread.spawn(.{}, watchLoop, .{self});
@@ -259,15 +267,17 @@ pub const Watcher = struct {
 
     /// Stop watching
     pub fn stop(self: *Watcher) void {
-        if (!self.running.load(.acquire)) {
-            return;
-        }
-
         self.running.store(false, .release);
+        // In a callback: the thread cannot wait for itself.
+        if (self.thread_id.load(.acquire) == Thread.getCurrentId()) return;
+        self.join();
+    }
 
+    fn join(self: *Watcher) void {
         if (self.thread) |thread| {
             thread.join();
             self.thread = null;
+            self.thread_id.store(0, .release);
         }
     }
 
@@ -292,6 +302,7 @@ pub const Watcher = struct {
     }
 
     fn watchLoop(self: *Watcher) void {
+        self.thread_id.store(Thread.getCurrentId(), .release);
         while (self.running.load(.acquire)) {
             self.checkForChanges();
             nanosleep(pollIntervalNs(self.options.poll_interval_ms));
@@ -354,41 +365,86 @@ fn getFileStat(path: []const u8) ?FileStat {
     };
 }
 
-/// Simple config reloader that wraps a Loader
+/// Loads a configuration again whenever a watched file changes.
+///
+/// Every load makes a new configuration. Only when it is complete and valid
+/// does it take the place of the old one, which stays in use otherwise. Readers
+/// `acquire` the current configuration and `release` it when done; it stays
+/// valid that long, also after `deinit` of the reloader.
+///
+/// The allocator must be thread-safe, and the reloader must not be moved once
+/// `watchConfig` has been called.
 pub fn ConfigReloader(comptime T: type) type {
     const loader_mod = @import("loader.zig");
 
     return struct {
-        loader: *loader_mod.Loader(T),
+        allocator: Allocator,
+        loader: *const loader_mod.Loader(T),
+        load_options: loader_mod.LoadOptions,
         watcher: Watcher,
-        on_reload: ?*const fn (*loader_mod.Loader(T)) void,
+        /// Checks a new configuration before it is used.
+        validate: ?*const fn (*const T) anyerror!void = null,
+        on_reload: ?*const fn (*const T) void = null,
+        mutex: Mutex = .{},
+        current: ?*Snapshot = null,
 
         const Self = @This();
 
-        pub fn init(allocator: Allocator, loader: *loader_mod.Loader(T), options: WatchOptions) Self {
+        pub const Snapshot = struct {
+            /// Valid until `release`, like the strings in it
+            config: T,
+            loader: loader_mod.Loader(T),
+            references: std.atomic.Value(usize) = .init(1),
+
+            pub fn release(self: *Snapshot) void {
+                if (self.references.fetchSub(1, .acq_rel) != 1) return;
+                const allocator = self.loader.allocator;
+                self.loader.deinit();
+                allocator.destroy(self);
+            }
+        };
+
+        /// Every load starts with the settings of `loader` (see
+        /// `Loader.cloneSettings`) and calls `load(load_options)`. `loader` and
+        /// the strings in `load_options` must stay valid, and `loader`
+        /// unchanged, until `deinit`.
+        pub fn init(allocator: Allocator, loader: *const loader_mod.Loader(T), load_options: loader_mod.LoadOptions, options: WatchOptions) Self {
             return .{
+                .allocator = allocator,
                 .loader = loader,
+                .load_options = load_options,
                 .watcher = Watcher.init(allocator, options),
-                .on_reload = null,
             };
         }
 
         pub fn deinit(self: *Self) void {
             self.watcher.deinit();
+            if (self.current) |snapshot| snapshot.release();
         }
 
-        /// Set callback for after reload
-        pub fn onReload(self: *Self, callback: *const fn (*loader_mod.Loader(T)) void) void {
+        /// Set a check that a new configuration must pass. Call it before
+        /// `start`.
+        pub fn setValidator(self: *Self, validate: *const fn (*const T) anyerror!void) void {
+            self.validate = validate;
+        }
+
+        /// Set callback for after reload. It is called with the new
+        /// configuration, usually on the thread of the watcher; to keep the
+        /// configuration, `acquire` it. Call `onReload` before `start`.
+        pub fn onReload(self: *Self, callback: *const fn (*const T) void) void {
             self.on_reload = callback;
         }
 
-        /// Watch a config file and auto-reload on changes
+        /// Reload when this file changes. Which files are loaded is up to
+        /// `load_options`.
         pub fn watchConfig(self: *Self, path: []const u8) !void {
             try self.watcher.addPathWithData(path, reloadCallback, self);
         }
 
-        /// Start watching
+        /// Start watching, after loading the configuration if that has not
+        /// been done.
         pub fn start(self: *Self) !void {
+            if (self.acquire()) |snapshot| snapshot.release() else try self.reload();
             try self.watcher.start();
         }
 
@@ -397,18 +453,48 @@ pub fn ConfigReloader(comptime T: type) type {
             self.watcher.stop();
         }
 
+        /// The current configuration, or null before the first load. The
+        /// caller must `release` it.
+        pub fn acquire(self: *Self) ?*Snapshot {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const snapshot = self.current orelse return null;
+            _ = snapshot.references.fetchAdd(1, .monotonic);
+            return snapshot;
+        }
+
+        /// Load now. After an error the current configuration stays in use.
+        pub fn reload(self: *Self) !void {
+            const snapshot = try self.allocator.create(Snapshot);
+            snapshot.* = .{
+                .config = .{},
+                .loader = self.loader.cloneSettings(self.allocator) catch |err| {
+                    self.allocator.destroy(snapshot);
+                    return err;
+                },
+            };
+            // Once for this function, once for `current`
+            defer snapshot.release();
+            snapshot.config = try snapshot.loader.load(self.load_options);
+            if (self.validate) |validate| try validate(&snapshot.config);
+
+            _ = snapshot.references.fetchAdd(1, .monotonic);
+            self.mutex.lock();
+            const old = self.current;
+            self.current = snapshot;
+            self.mutex.unlock();
+            if (old) |o| o.release();
+
+            if (self.on_reload) |callback| callback(&snapshot.config);
+        }
+
         fn reloadCallback(path: []const u8, event: ChangeEvent, user_data: ?*anyopaque) void {
-            _ = path;
+            // A file is often deleted to be replaced.
             if (event == .deleted) return;
-
-            if (user_data) |ptr| {
-                const self: *Self = @ptrCast(@alignCast(ptr));
-                self.loader.reset();
-
-                if (self.on_reload) |callback| {
-                    callback(self.loader);
-                }
-            }
+            const self: *Self = @ptrCast(@alignCast(user_data.?));
+            self.reload() catch |err| {
+                std.log.warn("config: {s} has changed but cannot be used ({t}); the configuration stays as it was", .{ path, err });
+            };
         }
     };
 }
