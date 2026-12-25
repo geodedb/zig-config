@@ -22,6 +22,13 @@
 /// resource exhaustion from malicious or corrupted files.
 pub const MAX_CONFIG_FILE_SIZE: usize = 1024 * 1024;
 
+/// Maximum nesting depth of configuration values (128)
+/// Values are walked recursively, so this bounds the stack that takes.
+pub const MAX_NESTING_DEPTH: usize = 128;
+
+/// Maximum number of values in a YAML file, counting an alias as a copy
+pub const MAX_YAML_NODES: usize = 100_000;
+
 /// Maximum size for remote API responses (1 MB)
 pub const MAX_REMOTE_RESPONSE_SIZE: usize = 1024 * 1024;
 

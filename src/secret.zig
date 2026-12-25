@@ -118,6 +118,14 @@ pub fn isPathSafeStrict(path: []const u8) bool {
 /// Errors returned by no-follow file helpers.
 pub const OpenNoFollowError = error{SymlinkNotAllowed} || std.posix.OpenError || std.Io.File.OpenError;
 
+/// Open a configuration file for reading. Follows symbolic links: the operator
+/// has named the file, and mounted configuration often consists of links
+/// (Kubernetes ConfigMaps). Files that are written, and secrets, are opened
+/// without following them.
+pub fn openConfigFile(path: []const u8) std.Io.File.OpenError!std.Io.File {
+    return std.Io.Dir.cwd().openFile(std.Io.Threaded.global_single_threaded.io(), path, .{});
+}
+
 /// Open a file for read-only access without following symlinks when supported.
 /// On Windows, falls back to an explicit symlink check.
 /// Security (SEC-06): On Windows, the stat-then-open pattern used here has a

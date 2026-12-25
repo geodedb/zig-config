@@ -16,6 +16,8 @@ pub const Source = enum {
     flag,
     /// Value from environment variable
     env,
+    /// Value from a .env file
+    dotenv,
     /// Value from project-level config (CWD)
     project,
     /// Value from user-level config (~/.config)
@@ -32,6 +34,7 @@ pub const Source = enum {
             .override => "override",
             .flag => "flag",
             .env => "env",
+            .dotenv => "dotenv",
             .project => "project",
             .user => "user",
             .system => "system",
@@ -46,11 +49,12 @@ pub const Source = enum {
             .override => 0,
             .flag => 1,
             .env => 2,
-            .project => 3,
-            .user => 4,
-            .system => 5,
-            .runtime_default => 6,
-            .default => 7,
+            .dotenv => 3,
+            .project => 4,
+            .user => 5,
+            .system => 6,
+            .runtime_default => 7,
+            .default => 8,
         };
     }
 };
@@ -264,7 +268,8 @@ fn hexDigit(nibble: u4) u8 {
 
 test "Source precedence" {
     try std.testing.expect(Source.flag.precedence() < Source.env.precedence());
-    try std.testing.expect(Source.env.precedence() < Source.project.precedence());
+    try std.testing.expect(Source.env.precedence() < Source.dotenv.precedence());
+    try std.testing.expect(Source.dotenv.precedence() < Source.project.precedence());
     try std.testing.expect(Source.project.precedence() < Source.user.precedence());
     try std.testing.expect(Source.user.precedence() < Source.system.precedence());
     try std.testing.expect(Source.system.precedence() < Source.default.precedence());

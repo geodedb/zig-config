@@ -19,7 +19,7 @@ A comprehensive configuration management library for Zig 0.16.0, inspired by [Vi
 - **Type-safe loading** - Generic Loader with compile-time struct validation
 - **XDG compliance** - Respects XDG Base Directory Specification
 - **Cross-platform** - Native paths for Linux, macOS, and Windows
-- **Precedence rules** - override > flags > env > project > user > system > runtime_default > defaults
+- **Precedence rules** - override > flags > env > .env > project > user > system > runtime_default > defaults
 - **Secure secrets** - File/stdin only, never flags/env (unlike Viper!)
 - **Encrypted secrets** - HashiCorp Vault and 1Password CLI providers (AWS KMS, GCP KMS, and encrypted-file-at-rest are not currently supported)
 - **Validation** - Built-in validators for common patterns (email, URL, IPv4, port, etc.)
@@ -236,7 +236,7 @@ defer loader.deinit();
 try loader.set("port", "9000");
 try loader.set("debug", "true");
 
-// Set runtime defaults (lowest precedence, below struct defaults)
+// Set runtime defaults (they only take precedence over struct defaults)
 try loader.setDefault("host", "0.0.0.0");
 
 const cfg = try loader.load(.{ .app_name = "myapp" });
@@ -328,18 +328,24 @@ if (loader.has("host")) {
 
 ## Configuration Precedence
 
-Values are loaded in this order (higher priority overrides lower):
+Whatever the order in which they are loaded, the source with the higher priority wins:
 
 | Priority | Source | Description |
 |----------|--------|-------------|
 | 0 (highest) | Override | Explicit `set()` calls |
 | 1 | Flags | Command-line overrides |
 | 2 | Environment | `PREFIX_FIELD` env vars |
-| 3 | Project | `./config.toml` |
-| 4 | User | `~/.config/APP/config.toml` |
-| 5 | System | `/etc/APP/config.toml` |
-| 6 | Runtime Default | `setDefault()` calls |
-| 7 (lowest) | Default | Struct field default values |
+| 3 | Dotenv | `./.env` |
+| 4 | Project | `./config.toml` or a search path, then `config_path` |
+| 5 | User | `~/.config/APP/config.toml` |
+| 6 | System | `/etc/APP/config.toml` |
+| 7 | Runtime Default | `setDefault()` calls |
+| 8 (lowest) | Default | Struct field default values |
+
+A missing file is not an error, except the one in `config_path`. A file that
+cannot be read or parsed, and a value that does not fit its field, are: `load`
+returns `IoError`, `ParseError` or `InvalidValue`, and the log names the file
+and the key. With `.on_invalid = .warn` it goes on without them.
 
 ## Documentation
 

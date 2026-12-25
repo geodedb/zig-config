@@ -44,13 +44,15 @@ test "Format.fromExtension" {
 }
 
 test "parseBool" {
-    try std.testing.expect(parseBool("true"));
-    try std.testing.expect(parseBool("1"));
-    try std.testing.expect(parseBool("yes"));
-    try std.testing.expect(parseBool("on"));
-    try std.testing.expect(!parseBool("false"));
-    try std.testing.expect(!parseBool("0"));
-    try std.testing.expect(!parseBool("no"));
+    try std.testing.expect(try parseBool("true"));
+    try std.testing.expect(try parseBool("1"));
+    try std.testing.expect(try parseBool("yes"));
+    try std.testing.expect(try parseBool("on"));
+    try std.testing.expect(!try parseBool("false"));
+    try std.testing.expect(!try parseBool("0"));
+    try std.testing.expect(!try parseBool("no"));
+    try std.testing.expectError(error.InvalidValue, parseBool(""));
+    try std.testing.expectError(error.InvalidValue, parseBool("true # x"));
 }
 
 test "Set() overrides all sources" {
@@ -532,10 +534,10 @@ test "loadFromPath rejects path traversal (GAP: isPathSafe #107)" {
     var loader = Loader(Config).init(std.testing.allocator);
     defer loader.deinit();
 
-    // Paths with ".." traversal must return FileNotFound
-    try std.testing.expectError(LoadError.FileNotFound, loader.loadFromPath("../../etc/passwd", .project));
-    try std.testing.expectError(LoadError.FileNotFound, loader.loadFromPath("../secret.toml", .project));
-    try std.testing.expectError(LoadError.FileNotFound, loader.loadFromPath("foo/../../../etc/shadow", .system));
+    // Paths with ".." traversal must not look like missing files
+    try std.testing.expectError(LoadError.PathTraversalDetected, loader.loadFromPath("../../etc/passwd", .project));
+    try std.testing.expectError(LoadError.PathTraversalDetected, loader.loadFromPath("../secret.toml", .project));
+    try std.testing.expectError(LoadError.PathTraversalDetected, loader.loadFromPath("foo/../../../etc/shadow", .system));
 }
 
 test "loadDotEnv rejects path traversal (GAP: isPathSafe + openFileReadNoFollow #108)" {
@@ -546,10 +548,8 @@ test "loadDotEnv rejects path traversal (GAP: isPathSafe + openFileReadNoFollow 
     var loader = Loader(Config).init(std.testing.allocator);
     defer loader.deinit();
 
-    // loadDotEnv with ".." paths should silently return (not crash or load)
-    // After the fix it returns early due to isPathSafe check
-    try loader.loadDotEnv("../../.env", .project);
-    try loader.loadDotEnv("../.env", .project);
+    try std.testing.expectError(LoadError.PathTraversalDetected, loader.loadDotEnv("../../.env", .project));
+    try std.testing.expectError(LoadError.PathTraversalDetected, loader.loadDotEnv("../.env", .project));
 
     // Verify no values were loaded from traversal paths
     try std.testing.expect(!loader.isSet("host"));

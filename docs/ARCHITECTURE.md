@@ -66,16 +66,17 @@ Values are loaded in this order (later sources override earlier):
 1. **default** -- Struct field default values
 2. **system** -- `/etc/APP/config.EXT`
 3. **user** -- `~/.config/APP/config.EXT` (XDG)
-4. **project** -- `./config.EXT`
-5. **env** -- Environment variables (`PREFIX_FIELD`)
-6. **flag** -- Command-line overrides (highest priority)
+4. **project** -- `./config.EXT`, then `config_path`
+5. **dotenv** -- `./.env`
+6. **env** -- Environment variables (`PREFIX_FIELD`)
+7. **flag** -- Command-line overrides (highest priority)
 
 The provenance module additionally tracks `override` (explicit `Set()`) and `runtime_default`
 (`SetDefault()`) sources for Viper-compatible precedence.
 
 ### Provenance Tracking (`provenance.zig`)
 
-Every configuration value is annotated with its `Source` (flag, env, project, user, system,
+Every configuration value is annotated with its `Source` (flag, env, dotenv, project, user, system,
 default, override, runtime_default) and an optional source path. The `ProvenanceTracker`
 records all tracked values and supports JSON-serialized output with proper escaping.
 

@@ -199,6 +199,7 @@ The precedence system has security implications:
 |--------|------------|----------------|
 | flag | Highest | Never for secrets |
 | env | High | Never for secrets |
+| dotenv | High | Never for secrets; check file permissions |
 | project | Medium | Check file permissions |
 | user | Medium | User-controlled |
 | system | Low | Admin-controlled |

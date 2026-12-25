@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `watch.watchFile` returns `*Watcher` instead of `Watcher`; `deinit` frees it (SONNY-8461).
 - `load` returns `OwnedConfig(T)` like `loadParallel`: the configuration is in `.config`, and `deinit` frees its strings (SONNY-8461).
+- `Loader` returns an error for files that cannot be read or parsed (`IoError`, `ParseError`) and for values that do not fit their field (`InvalidValue`), from every source; the log names the file and the key. `on_invalid = .warn` goes on without them. Missing files are still allowed, except the one in `config_path`, and with `optional = false` one must exist (SONNY-8461).
+- `Loader` reads TOML and YAML with the libraries that `parseFile` uses: strings in TOML need quotes, comments are not part of a value, and a nested key sets the field named by its path (`@"server.port"`), no longer the field of the same last name (SONNY-8461).
+- `Loader` applies the documented precedence in any order of loading: override, flags, environment, `.env` (new `Source.dotenv`), project file and `config_path`, user, system. `config_path` had the precedence of a flag before and now yields to the environment and `.env` (SONNY-8461).
+- `Loader` follows symbolic links to configuration files; a path with `..` gives `PathTraversalDetected` instead of `FileNotFound` (SONNY-8461).
+- `parseBool` accepts any case and returns `InvalidValue` for everything that is not a boolean (SONNY-8461).
+- A struct with a field type that `Loader` cannot set no longer compiles; before, such fields were ignored (SONNY-8461).
+
+### Added
+
+- `Loader` sets enum fields by name; `null` empties an optional field; integers may be written as `0x`, `0o` and `0b` (SONNY-8461).
+- `LoadOptions.use_cwd`: whether to read the working directory (SONNY-8461).
 
 ### Fixed
 
@@ -19,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Parallel functions process every item, also when the pool takes only a part (SONNY-8461).
 - `parallelValidate` checks `pattern` and `range` rules (parameter `min..max`); a rule with a missing or malformed parameter makes the field invalid (SONNY-8461).
 - Aliases, environment bindings, the prefix of `automaticEnv` and the key delimiter stay valid after `Loader.reset`, and the loader copies the keys it is given (SONNY-8461).
+- `Loader` limits the nesting of values to 128 levels in all formats (SONNY-8461).
 
 ## [0.1.20] - 2026-12-21
 
