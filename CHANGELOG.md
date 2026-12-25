@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Watcher.start` can be called again after it failed (SONNY-8461).
 - Parallel functions process every item, also when the pool takes only a part (SONNY-8461).
 - `parallelValidate` checks `pattern` and `range` rules (parameter `min..max`); a rule with a missing or malformed parameter makes the field invalid (SONNY-8461).
+- Aliases, environment bindings, the prefix of `automaticEnv` and the key delimiter stay valid after `Loader.reset`, and the loader copies the keys it is given (SONNY-8461).
 
 ## [0.1.20] - 2026-12-21
 

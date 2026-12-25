@@ -154,6 +154,8 @@ pub fn Loader(comptime T: type) type {
         runtime_defaults: std.StringHashMap([]const u8),
         /// Arena for string allocations
         arena: std.heap.ArenaAllocator,
+        /// Strings of the settings that `reset` keeps
+        settings_arena: std.heap.ArenaAllocator,
         /// Search paths for config files (Viper's AddConfigPath)
         search_paths: std.ArrayListUnmanaged([]const u8),
         /// Config file name without extension (Viper's SetConfigName)
@@ -174,6 +176,7 @@ pub fn Loader(comptime T: type) type {
                 .overrides = std.StringHashMap([]const u8).init(allocator),
                 .runtime_defaults = std.StringHashMap([]const u8).init(allocator),
                 .arena = std.heap.ArenaAllocator.init(allocator),
+                .settings_arena = std.heap.ArenaAllocator.init(allocator),
                 .search_paths = .empty,
             };
         }
@@ -187,6 +190,7 @@ pub fn Loader(comptime T: type) type {
             self.runtime_defaults.deinit();
             self.search_paths.deinit(self.allocator);
             self.arena.deinit();
+            self.settings_arena.deinit();
         }
 
         /// Reset the loader to initial state, freeing all loaded values
@@ -204,7 +208,8 @@ pub fn Loader(comptime T: type) type {
             // Clear search paths (they used arena memory)
             self.search_paths.clearRetainingCapacity();
             self.config_name = null;
-            // Keep aliases and env bindings as they are configuration
+            // Aliases, env bindings, automatic env and the key delimiter are
+            // settings and stay (their strings are in `settings_arena`).
         }
 
         // =====================================================================
@@ -214,7 +219,7 @@ pub fn Loader(comptime T: type) type {
         /// Set a value explicitly (highest precedence - like Viper's Set)
         /// This value will override all other sources including flags and env vars.
         pub fn set(self: *Self, key: []const u8, value: []const u8) !void {
-            const norm_key = self.normalizeKey(key);
+            const norm_key = try self.ownKey(&self.arena, key);
             const owned_value = try self.arena.allocator().dupe(u8, value);
             try self.overrides.put(norm_key, owned_value);
             try self.tracker.set(norm_key, owned_value, .override, "set()");
@@ -224,7 +229,7 @@ pub fn Loader(comptime T: type) type {
         /// This is lower precedence than struct defaults and will only apply
         /// if no other source provides a value.
         pub fn setDefault(self: *Self, key: []const u8, value: []const u8) !void {
-            const norm_key = self.normalizeKey(key);
+            const norm_key = try self.ownKey(&self.arena, key);
             const owned_value = try self.arena.allocator().dupe(u8, value);
             try self.runtime_defaults.put(norm_key, owned_value);
             // Only set in tracker if no value exists yet
@@ -236,10 +241,9 @@ pub fn Loader(comptime T: type) type {
         /// Register a key alias (like Viper's RegisterAlias)
         /// After registration, both keys reference the same value.
         pub fn registerAlias(self: *Self, alias: []const u8, canonical: []const u8) !void {
-            const norm_alias = self.normalizeKey(alias);
-            const norm_canonical = self.normalizeKey(canonical);
-            const owned_canonical = try self.arena.allocator().dupe(u8, norm_canonical);
-            try self.aliases.put(norm_alias, owned_canonical);
+            const owned_alias = try self.ownKey(&self.settings_arena, alias);
+            const owned_canonical = try self.ownKey(&self.settings_arena, canonical);
+            try self.aliases.put(owned_alias, owned_canonical);
         }
 
         /// Check if a key has been explicitly set (not just default)
@@ -414,7 +418,7 @@ pub fn Loader(comptime T: type) type {
         /// Use "/" for path-like keys, ":" for namespace-style, etc.
         /// Set to "" to disable nested key parsing
         pub fn setKeyDelimiter(self: *Self, delimiter: []const u8) !void {
-            self.key_delimiter = try self.arena.allocator().dupe(u8, delimiter);
+            self.key_delimiter = try self.settings_arena.allocator().dupe(u8, delimiter);
         }
 
         /// Get current key delimiter
@@ -493,12 +497,13 @@ pub fn Loader(comptime T: type) type {
         /// Bind a config key to specific environment variable(s)
         /// Like Viper's BindEnv - explicitly maps a key to env vars.
         pub fn bindEnv(self: *Self, key: []const u8, env_vars: []const []const u8) !void {
-            const norm_key = self.normalizeKey(key);
+            const settings = self.settings_arena.allocator();
+            const norm_key = try self.ownKey(&self.settings_arena, key);
 
             // Copy env var names
-            const owned_vars = try self.arena.allocator().alloc([]const u8, env_vars.len);
+            const owned_vars = try settings.alloc([]const u8, env_vars.len);
             for (env_vars, 0..) |env_var, i| {
-                owned_vars[i] = try self.arena.allocator().dupe(u8, env_var);
+                owned_vars[i] = try settings.dupe(u8, env_var);
             }
 
             try self.env_bindings.put(norm_key, owned_vars);
@@ -513,7 +518,7 @@ pub fn Loader(comptime T: type) type {
         /// Like Viper's AutomaticEnv - auto-discovers all prefixed env vars.
         pub fn automaticEnv(self: *Self, prefix: []const u8) !void {
             self.automatic_env_enabled = true;
-            self.automatic_env_prefix = try self.arena.allocator().dupe(u8, prefix);
+            self.automatic_env_prefix = try self.settings_arena.allocator().dupe(u8, prefix);
         }
 
         /// Set the environment key replacer
@@ -559,15 +564,21 @@ pub fn Loader(comptime T: type) type {
         // Key Normalization and Alias Resolution
         // =====================================================================
 
-        /// Normalize a key based on case sensitivity setting (WRITE paths).
+        /// A copy of `key` in `arena`, in lower case when case_insensitive
+        /// is true: for keys that are stored.
+        fn ownKey(self: *const Self, arena: *std.heap.ArenaAllocator, key: []const u8) Allocator.Error![]const u8 {
+            if (self.case_insensitive) return std.ascii.allocLowerString(arena.allocator(), key);
+            return arena.allocator().dupe(u8, key);
+        }
+
+        /// Normalize a key based on case sensitivity setting.
         /// When case_insensitive is true, converts the key to lowercase
         /// using the arena allocator so the normalized key outlives the call.
         /// Returns the original key unchanged when case_insensitive is false.
         ///
-        /// Use this only on paths that STORE the normalized key (set,
-        /// setDefault, registerAlias, bindEnv, automaticEnv). Read-only paths
-        /// must use `normalizeKeyTransient` to avoid leaking arena memory on
-        /// every lookup (P-NEW-01 / PERF-20).
+        /// The result may be `key` itself, so it is not for keys that are
+        /// stored (`ownKey`). Lookups use `normalizeKeyTransient` to avoid
+        /// leaking arena memory every time (P-NEW-01 / PERF-20).
         pub fn normalizeKey(self: *const Self, key: []const u8) []const u8 {
             if (!self.case_insensitive) {
                 return key;
@@ -1497,4 +1508,5 @@ pub fn load(comptime T: type, options: LoadOptions, allocator: Allocator) LoadEr
 
 test {
     _ = @import("loader_test.zig");
+    _ = @import("loader_load_test.zig");
 }

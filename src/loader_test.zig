@@ -1135,22 +1135,22 @@ test "GAP-0067: setFieldFromEnvKey matches mixed-case env keys" {
 }
 
 /// A file in a temporary directory, with a path for the loader.
-const TmpFile = struct {
+pub const TmpFile = struct {
     tmp: std.testing.TmpDir,
     path_buf: [128]u8 = undefined,
 
-    fn init(name: []const u8, content: []const u8) !TmpFile {
+    pub fn init(name: []const u8, content: []const u8) !TmpFile {
         var self: TmpFile = .{ .tmp = std.testing.tmpDir(.{}) };
         errdefer self.tmp.cleanup();
         try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = content });
         return self;
     }
 
-    fn deinit(self: *TmpFile) void {
+    pub fn deinit(self: *TmpFile) void {
         self.tmp.cleanup();
     }
 
-    fn path(self: *TmpFile, name: []const u8) []const u8 {
+    pub fn path(self: *TmpFile, name: []const u8) []const u8 {
         return std.fmt.bufPrint(&self.path_buf, ".zig-cache/tmp/{s}/{s}", .{ self.tmp.sub_path, name }) catch unreachable;
     }
 };
