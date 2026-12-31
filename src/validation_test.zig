@@ -384,3 +384,40 @@ test "url validation" {
     try url("ftp://example.com");
     try std.testing.expectError(ValidationError.PatternMismatch, url("not-a-url"));
 }
+
+test "matchPattern escapes in classes" {
+    try std.testing.expect(!matchPattern("^[^\\s]+$", "a b"));
+    try std.testing.expect(matchPattern("^[^\\s]+$", "ab"));
+    try std.testing.expect(matchPattern("^[\\d.]+$", "1.20"));
+    try std.testing.expect(!matchPattern("^[\\d.]+$", "1.d"));
+    try std.testing.expect(matchPattern("^[\\]x]+$", "x]"));
+    try std.testing.expect(!matchPattern("^[\\]x]+$", "\\"));
+    try std.testing.expect(matchPattern("^[]x]+$", "x]"));
+    try std.testing.expect(!matchPattern("^[^]x]+$", "a]"));
+    try std.testing.expect(matchPattern("^[a\\-c]+$", "a-c"));
+    try std.testing.expect(!matchPattern("^[a\\-c]+$", "b"));
+    try std.testing.expect(matchPattern("^[a-]+$", "a-"));
+    try std.testing.expect(matchPattern("^[\\w-]+$", "a_b-1"));
+}
+
+test "matchPattern gives back what a quantifier took" {
+    try std.testing.expect(matchPattern("^.+\\.com$", "example.com"));
+    try std.testing.expect(matchPattern("^[a-z]+z$", "abcz"));
+    try std.testing.expect(!matchPattern("^[a-z]+z$", "abc"));
+    try std.testing.expect(!matchPattern("^a+a$", "a"));
+}
+
+test "matchPattern long inputs" {
+    const long = "a" ** 50_000;
+    try std.testing.expect(matchPattern("^a*$", long));
+    try std.testing.expect(matchPattern("^.*b$", long ++ "b"));
+    try std.testing.expect(matchPattern("^a+$", long));
+    // The limit on the work still holds.
+    try std.testing.expect(!matchPatternBounded("^.*.*.*.*b$", long, 10_000));
+}
+
+test "matchPattern anchors inside a pattern" {
+    try std.testing.expect(!matchPattern("a^b", "ab"));
+    try std.testing.expect(!matchPattern("a$b", "ab"));
+    try std.testing.expect(matchPattern("a\\$b", "a$b"));
+}

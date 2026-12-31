@@ -389,11 +389,14 @@ pub fn parseFile(allocator: Allocator, path: []const u8) !Value {
     return parseContent(allocator, content, format);
 }
 
+/// A lack of memory is passed on; the rest is a ParseError.
+fn parseError(err: anyerror) error{ OutOfMemory, ParseError } {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.ParseError;
+}
+
 fn parseYamlContent(allocator: Allocator, content: []const u8) !Value.ValueData {
     // Use the external yaml library
-    var docs = yaml.loadAll(allocator, content, .{}) catch {
-        return error.ParseError;
-    };
+    var docs = yaml.loadAll(allocator, content, .{}) catch |err| return parseError(err);
     defer {
         for (docs) |*d| d.deinit();
         allocator.free(docs);
@@ -403,15 +406,22 @@ fn parseYamlContent(allocator: Allocator, content: []const u8) !Value.ValueData 
         return .{ .null = {} };
     }
 
-    // Resolve the first document to a value
-    const resolved = yaml.resolveToValue(allocator, &docs[0], .{}) catch {
-        return error.ParseError;
+    // The library resolves quoted scalars like plain ones ("123" to a number):
+    // give them the tag that they have by definition.
+    for (docs[0].inner.nodes.items) |*node| switch (node.*) {
+        .s => |*scalar| if (scalar.style != .plain and mem.eql(u8, scalar.meta.tag, "?")) {
+            scalar.meta.tag = "tag:yaml.org,2002:str";
+        },
+        else => {},
     };
+
+    // Resolve the first document to a value
+    const resolved = yaml.resolveToValue(allocator, &docs[0], .{}) catch |err| return parseError(err);
 
     return convertYamlValue(allocator, resolved);
 }
 
-fn convertYamlValue(allocator: Allocator, val: yaml.Value) !Value.ValueData {
+fn convertYamlValue(allocator: Allocator, val: yaml.Value) error{ OutOfMemory, ParseError }!Value.ValueData {
     return switch (val) {
         .null => .{ .null = {} },
         .bool => |b| .{ .bool = b },
@@ -439,8 +449,11 @@ fn convertYamlValue(allocator: Allocator, val: yaml.Value) !Value.ValueData {
             for (pairs) |pair| {
                 // pair.k and pair.v are yaml.Value
                 const key = switch (pair.k) {
-                    .str => |s| try allocator.dupe(u8, s),
-                    else => continue, // Skip non-string keys
+                    .str, .big_int => |s| try allocator.dupe(u8, s),
+                    .bool => |b| try allocator.dupe(u8, if (b) "true" else "false"),
+                    .int => |i| try std.fmt.allocPrint(allocator, "{d}", .{i}),
+                    .float => |f| try std.fmt.allocPrint(allocator, "{d}", .{f}),
+                    else => return error.ParseError,
                 };
                 try map.put(allocator, key, Value{
                     .allocator = allocator,
@@ -460,10 +473,11 @@ fn parseJsonContent(allocator: Allocator, content: []const u8) !Value.ValueData 
     };
     defer parsed.deinit();
 
-    return convertStdJsonValue(allocator, parsed.value);
+    return convertStdJsonValue(allocator, parsed.value, 0);
 }
 
-fn convertStdJsonValue(allocator: Allocator, val: std.json.Value) !Value.ValueData {
+fn convertStdJsonValue(allocator: Allocator, val: std.json.Value, depth: usize) error{ OutOfMemory, ParseError }!Value.ValueData {
+    if (depth > limits.MAX_NESTING_DEPTH) return error.ParseError;
     return switch (val) {
         .null => .{ .null = {} },
         .bool => |b| .{ .bool = b },
@@ -475,7 +489,7 @@ fn convertStdJsonValue(allocator: Allocator, val: std.json.Value) !Value.ValueDa
             for (arr.items, 0..) |item, i| {
                 list[i] = Value{
                     .allocator = allocator,
-                    .data = try convertStdJsonValue(allocator, item),
+                    .data = try convertStdJsonValue(allocator, item, depth + 1),
                 };
             }
             return .{ .list = list };
@@ -489,7 +503,7 @@ fn convertStdJsonValue(allocator: Allocator, val: std.json.Value) !Value.ValueDa
                 const key = try allocator.dupe(u8, entry.key_ptr.*);
                 try map.put(allocator, key, Value{
                     .allocator = allocator,
-                    .data = try convertStdJsonValue(allocator, entry.value_ptr.*),
+                    .data = try convertStdJsonValue(allocator, entry.value_ptr.*, depth + 1),
                 });
             }
             return .{ .map = map };
@@ -509,9 +523,7 @@ fn convertStdJsonValue(allocator: Allocator, val: std.json.Value) !Value.ValueDa
 
 fn parseTomlContent(allocator: Allocator, content: []const u8) !Value.ValueData {
     // Use the external toml library
-    var doc = toml.parse(allocator, content, .{}) catch {
-        return error.ParseError;
-    };
+    var doc = toml.parse(allocator, content, .{}) catch |err| return parseError(err);
     defer doc.deinit();
 
     return convertTomlValue(allocator, doc.root.*);
@@ -547,71 +559,17 @@ fn convertTomlValue(allocator: Allocator, val: toml.Value) error{OutOfMemory}!Va
             }
             return .{ .map = map };
         },
-        .datetime => |dt| {
-            // Convert datetime to string representation
+        inline .datetime, .datetime_local, .date_local, .time_local => |t| {
             var buf: [64]u8 = undefined;
-            const len = formatTomlDatetime(&buf, dt);
-            return .{ .string = try allocator.dupe(u8, buf[0..len]) };
-        },
-        .datetime_local => |dt| {
-            var buf: [64]u8 = undefined;
-            const len = formatTomlDatetimeLocal(&buf, dt);
-            return .{ .string = try allocator.dupe(u8, buf[0..len]) };
-        },
-        .date_local => |d| {
-            var buf: [16]u8 = undefined;
-            const len = formatTomlDateLocal(&buf, d);
-            return .{ .string = try allocator.dupe(u8, buf[0..len]) };
-        },
-        .time_local => |t| {
-            var buf: [16]u8 = undefined;
-            const len = formatTomlTimeLocal(&buf, t);
-            return .{ .string = try allocator.dupe(u8, buf[0..len]) };
+            var writer: std.Io.Writer = .fixed(&buf);
+            t.format(&writer) catch unreachable; // at most 35 bytes
+            return .{ .string = try allocator.dupe(u8, writer.buffered()) };
         },
     };
-}
-
-// R-02: Generic datetime formatter shared by DateTime and DateTimeLocal.
-// Both types have the same year/month/day/hour/minute/second fields.
-fn formatTomlDatetimeFields(comptime T: type, val: T, buf: []u8) usize {
-    return (std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}", .{
-        val.year,
-        val.month,
-        val.day,
-        val.hour,
-        val.minute,
-        val.second,
-    }) catch @as([]u8, buf[0..0])).len;
-}
-
-fn formatTomlDatetime(buf: []u8, dt: toml.DateTime) usize {
-    return formatTomlDatetimeFields(toml.DateTime, dt, buf);
-}
-
-fn formatTomlDatetimeLocal(buf: []u8, dt: toml.DateTimeLocal) usize {
-    return formatTomlDatetimeFields(toml.DateTimeLocal, dt, buf);
-}
-
-fn formatTomlDateLocal(buf: []u8, d: toml.DateLocal) usize {
-    return (std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{
-        d.year,
-        d.month,
-        d.day,
-    }) catch @as([]u8, buf[0..0])).len;
-}
-
-fn formatTomlTimeLocal(buf: []u8, t: toml.TimeLocal) usize {
-    return (std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{
-        t.hour,
-        t.minute,
-        t.second,
-    }) catch @as([]u8, buf[0..0])).len;
 }
 
 fn parseIniContent(allocator: Allocator, content: []const u8) !Value.ValueData {
-    var doc = ini.parse(allocator, content) catch {
-        return error.ParseError;
-    };
+    var doc = ini.parse(allocator, content) catch |err| return parseError(err);
     defer doc.deinit();
 
     var map = StringArrayHashMap(Value).empty;
@@ -654,9 +612,7 @@ fn parseIniContent(allocator: Allocator, content: []const u8) !Value.ValueData {
 }
 
 fn parsePropertiesContent(allocator: Allocator, content: []const u8) !Value.ValueData {
-    var props = properties.parse(allocator, content) catch {
-        return error.ParseError;
-    };
+    var props = properties.parse(allocator, content) catch |err| return parseError(err);
     defer props.deinit();
 
     var map = StringArrayHashMap(Value).empty;
@@ -1026,6 +982,7 @@ test {
     _ = @import("integration_test.zig");
     _ = @import("config_files_test.zig");
     _ = @import("watch_test.zig");
+    _ = @import("serialize_test.zig");
 }
 
 test "FormatRegistry custom decoder" {

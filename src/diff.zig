@@ -291,12 +291,11 @@ fn trimmedEqual(a: []const u8, b: []const u8) bool {
 /// S-NEW-05: redaction mask written in place of a sensitive value.
 pub const redaction_mask = "***REDACTED***";
 
-/// S-NEW-05: options controlling how a diff is rendered, including opt-in
-/// value redaction (CWE-532/CWE-200).
+/// S-NEW-05: options controlling how a diff is rendered, including value
+/// redaction (CWE-532/CWE-200).
 pub const DiffFormatOptions = struct {
-    /// When true, mask the old/new values of keys judged sensitive. Default
-    /// false preserves the historical verbatim behavior of `formatDiff`.
-    redact: bool = false,
+    /// When true, mask the old/new values of keys judged sensitive.
+    redact: bool = true,
     /// Explicit list of sensitive key names (case-insensitive exact match).
     /// When null and `redact` is true, the built-in heuristic is used: keys
     /// containing `password`/`secret`/`token`/`key`/`credential`
@@ -352,19 +351,18 @@ fn renderValue(value: []const u8, key: []const u8, options: DiffFormatOptions) [
 
 /// Generate a human-readable diff report.
 ///
-/// **Security (S-NEW-05):** this prints config values verbatim. If a diff may
-/// contain resolved secrets, use `formatDiffWithOptions` with `redact = true`
-/// to mask sensitive values before writing to logs/CI output.
+/// **Security (S-NEW-05):** masks the values of keys that look sensitive.
+/// `formatDiffWithOptions` takes a list of keys, or `.redact = false` for all
+/// values as they are.
 pub fn formatDiff(allocator: Allocator, result: DiffResult) ![]u8 {
     return formatDiffWithOptions(allocator, result, .{});
 }
 
 /// Generate a human-readable diff report with formatting options.
 ///
-/// **Security (S-NEW-05):** set `options.redact = true` to mask the values of
-/// sensitive keys (default heuristic, or an explicit `options.sensitive_keys`
-/// list) so plaintext secrets are not written to logs/CI output. With the
-/// default `redact = false`, output is identical to `formatDiff`.
+/// **Security (S-NEW-05):** the values of sensitive keys (default heuristic, or
+/// an explicit `options.sensitive_keys` list) are masked unless
+/// `options.redact` is false.
 pub fn formatDiffWithOptions(allocator: Allocator, result: DiffResult, options: DiffFormatOptions) ![]u8 {
     var output: std.ArrayListUnmanaged(u8) = .empty;
     errdefer output.deinit(allocator);
@@ -848,10 +846,10 @@ test "case-insensitive compare detects removals correctly" {
 }
 
 // ---------------------------------------------------------------------------
-// S-NEW-05: opt-in value redaction for diff reports (CWE-532/CWE-200)
+// S-NEW-05: value redaction for diff reports (CWE-532/CWE-200)
 // ---------------------------------------------------------------------------
 
-test "S-NEW-05: formatDiff (default) still prints values verbatim" {
+test "S-NEW-05: formatDiff masks sensitive values" {
     var old = std.StringHashMap([]const u8).init(std.testing.allocator);
     defer old.deinit();
     var new = std.StringHashMap([]const u8).init(std.testing.allocator);
@@ -866,9 +864,8 @@ test "S-NEW-05: formatDiff (default) still prints values verbatim" {
     const report = try formatDiff(std.testing.allocator, result);
     defer std.testing.allocator.free(report);
 
-    // Default behavior unchanged: secret values present in output.
-    try std.testing.expect(mem.indexOf(u8, report, "hunter2") != null);
-    try std.testing.expect(mem.indexOf(u8, report, "swordfish") != null);
+    try std.testing.expect(mem.indexOf(u8, report, "hunter2") == null);
+    try std.testing.expect(mem.indexOf(u8, report, "swordfish") == null);
 }
 
 test "S-NEW-05: formatDiffWithOptions redacts sensitive keys by heuristic" {
@@ -946,7 +943,7 @@ test "S-NEW-05: formatDiffWithOptions explicit sensitive_keys list" {
     try std.testing.expect(mem.indexOf(u8, report, "localhost") != null);
 }
 
-test "S-NEW-05: formatDiffWithOptions redact=false matches formatDiff" {
+test "S-NEW-05: formatDiffWithOptions redact=false prints the values" {
     var old = std.StringHashMap([]const u8).init(std.testing.allocator);
     defer old.deinit();
     var new = std.StringHashMap([]const u8).init(std.testing.allocator);
@@ -958,12 +955,10 @@ test "S-NEW-05: formatDiffWithOptions redact=false matches formatDiff" {
     const result = try compare(std.testing.allocator, old, new);
     defer std.testing.allocator.free(result.changes);
 
-    const a = try formatDiff(std.testing.allocator, result);
-    defer std.testing.allocator.free(a);
     const b = try formatDiffWithOptions(std.testing.allocator, result, .{ .redact = false });
     defer std.testing.allocator.free(b);
 
-    try std.testing.expectEqualStrings(a, b);
+    try std.testing.expect(mem.indexOf(u8, b, "hunter2 -> swordfish") != null);
 }
 
 test "S-NEW-05: isSensitiveKey heuristic" {

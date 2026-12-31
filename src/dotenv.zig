@@ -24,7 +24,59 @@ const isPathSafe = secret.isPathSafe;
 pub const EnvEntry = struct {
     key: []const u8,
     value: []const u8,
+    /// Whether `value` is from double quotes and still contains escapes, which
+    /// `dupeValue` resolves. Only entries of `parseContent` can have them.
+    escaped: bool = false,
+
+    /// A copy of the value, in which `\n`, `\r`, `\t`, `\b`, `\f`, `\"`, `\\`,
+    /// `\$` and `\uXXXX` stand for the characters. Other backslashes stay.
+    pub fn dupeValue(self: EnvEntry, allocator: Allocator) Allocator.Error![]u8 {
+        if (!self.escaped) return allocator.dupe(u8, self.value);
+        var result: std.ArrayList(u8) = .empty;
+        errdefer result.deinit(allocator);
+        // The result is never longer than the input.
+        try result.ensureTotalCapacity(allocator, self.value.len);
+        var rest = self.value;
+        while (rest.len > 0) {
+            if (rest[0] == '\\' and rest.len > 1) {
+                const char: ?u8 = switch (rest[1]) {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'b' => 8,
+                    'f' => 12,
+                    '"', '\\', '$' => rest[1],
+                    else => null,
+                };
+                if (char) |c| {
+                    result.appendAssumeCapacity(c);
+                    rest = rest[2..];
+                    continue;
+                }
+                if (decodeUnicodeEscape(rest)) |codepoint| {
+                    var utf8: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(codepoint, &utf8) catch unreachable;
+                    result.appendSliceAssumeCapacity(utf8[0..len]);
+                    rest = rest[6..];
+                    continue;
+                }
+            }
+            result.appendAssumeCapacity(rest[0]);
+            rest = rest[1..];
+        }
+        return result.toOwnedSlice(allocator);
+    }
 };
+
+/// The character of a `\uXXXX` at the start of `text`
+fn decodeUnicodeEscape(text: []const u8) ?u21 {
+    if (text.len < 6 or text[1] != 'u') return null;
+    for (text[2..6]) |c| {
+        if (!std.ascii.isHex(c)) return null;
+    }
+    const codepoint = std.fmt.parseInt(u21, text[2..6], 16) catch unreachable;
+    return if (std.unicode.isSurrogateCodepoint(codepoint)) null else codepoint;
+}
 
 /// Free an owned `EnvEntry` slice returned by `load()`.
 /// This frees each entry's `.key` and `.value` allocations, then frees the
@@ -68,7 +120,7 @@ pub fn load(path: []const u8, allocator: Allocator) ![]EnvEntry {
     for (borrowed) |entry| {
         const owned_key = try allocator.dupe(u8, entry.key);
         errdefer allocator.free(owned_key);
-        const owned_value = try allocator.dupe(u8, entry.value);
+        const owned_value = try entry.dupeValue(allocator);
         try owned.append(allocator, .{
             .key = owned_key,
             .value = owned_value,
@@ -118,8 +170,9 @@ pub const EnvMap = struct {
     }
 
     /// Store copies of both; a value that is there already is replaced.
-    fn put(self: *Self, key: []const u8, value: []const u8) Allocator.Error!void {
-        const owned_value = try self.allocator.dupe(u8, value);
+    fn put(self: *Self, entry: EnvEntry) Allocator.Error!void {
+        const key = entry.key;
+        const owned_value = try entry.dupeValue(self.allocator);
         errdefer self.allocator.free(owned_value);
         if (self.entries.getPtr(key)) |existing| {
             self.allocator.free(existing.*);
@@ -183,7 +236,7 @@ pub fn applyContent(map: *EnvMap, content: []const u8) !void {
     const entries = try parseContent(content, map.allocator);
     defer map.allocator.free(entries);
 
-    for (entries) |entry| try map.put(entry.key, entry.value);
+    for (entries) |entry| try map.put(entry);
 }
 
 /// Apply loaded entries to an EnvMap
@@ -192,7 +245,7 @@ pub fn apply(entries: []const EnvEntry, allocator: Allocator) !EnvMap {
     var map = EnvMap.init(allocator);
     errdefer map.deinit();
 
-    for (entries) |entry| try map.put(entry.key, entry.value);
+    for (entries) |entry| try map.put(entry);
 
     return map;
 }
@@ -230,10 +283,12 @@ pub fn parseContent(content: []const u8, allocator: Allocator) ![]EnvEntry {
         var value = mem.trim(u8, trimmed[key_start + eq_pos + 1 ..], " \t");
 
         // Remove quotes
+        var escaped = false;
         if (value.len >= 2) {
             if ((value[0] == '"' and value[value.len - 1] == '"') or
                 (value[0] == '\'' and value[value.len - 1] == '\''))
             {
+                escaped = value[0] == '"' and mem.indexOfScalar(u8, value, '\\') != null;
                 value = value[1 .. value.len - 1];
             }
         }
@@ -241,6 +296,7 @@ pub fn parseContent(content: []const u8, allocator: Allocator) ![]EnvEntry {
         try entries.append(allocator, .{
             .key = key,
             .value = value,
+            .escaped = escaped,
         });
     }
 

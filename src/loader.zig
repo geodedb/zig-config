@@ -1219,7 +1219,9 @@ pub fn Loader(comptime T: type) type {
             // GAP-0067: these keys are conventionally UPPERCASE while struct
             // fields are lowercase, so their case never matters.
             for (entries) |entry| {
-                try self.setFieldAs(entry.key, entry.value, source, path, true);
+                const value = entry.dupeValue(self.allocator) catch return LoadError.OutOfMemory;
+                defer self.allocator.free(value);
+                try self.setFieldAs(entry.key, value, source, path, true);
             }
         }
 
@@ -1304,7 +1306,7 @@ pub fn Loader(comptime T: type) type {
             return switch (@typeInfo(V)) {
                 // Also 0x, 0o and 0b, which YAML and TOML have
                 .int => std.fmt.parseInt(V, trimmed, 0) catch LoadError.InvalidValue,
-                .float => std.fmt.parseFloat(V, trimmed) catch LoadError.InvalidValue,
+                .float => std.fmt.parseFloat(V, withoutYamlDot(trimmed)) catch LoadError.InvalidValue,
                 .@"enum" => std.meta.stringToEnum(V, trimmed) orelse LoadError.InvalidValue,
                 else => comptime unreachable, // see isSupportedType
             };
@@ -1328,6 +1330,15 @@ fn isSupportedType(comptime V: type) bool {
         .optional => |optional| @typeInfo(optional.child) != .optional and isSupportedType(optional.child),
         else => V == []const u8,
     };
+}
+
+/// YAML writes `.inf`, `-.inf` and `.nan`; the std library reads only `inf`,
+/// `-inf` and `nan`.
+fn withoutYamlDot(text: []const u8) []const u8 {
+    for ([_][2][]const u8{ .{ ".inf", "inf" }, .{ "+.inf", "inf" }, .{ "-.inf", "-inf" }, .{ ".nan", "nan" } }) |pair| {
+        if (std.ascii.eqlIgnoreCase(text, pair[0])) return pair[1];
+    }
+    return text;
 }
 
 /// Match field name with optional case insensitivity

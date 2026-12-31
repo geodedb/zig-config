@@ -134,12 +134,11 @@ pub const ProvenanceTracker = struct {
 
     /// Print JSON provenance report.
     ///
-    /// **Security (S-NEW-05):** this emits config values verbatim. If the
-    /// report may contain resolved secrets, use `printJsonRedacted` to mask
-    /// sensitive values before writing to logs/CI output.
+    /// **Security (S-NEW-05):** masks the values of keys that look sensitive.
+    /// `printJsonRedacted` takes a list of keys, or `.redact = false` for all
+    /// values as they are.
     pub fn printJson(self: *const Self, writer: anytype) !void {
-        // Backward compatible: never redact via the legacy entry point.
-        return self.printJsonImpl(writer, .{ .redact = false });
+        return self.printJsonImpl(writer, .{});
     }
 
     /// Print JSON provenance report with sensitive values masked.
@@ -179,14 +178,9 @@ pub const ProvenanceTracker = struct {
 pub const redaction_mask = "***REDACTED***";
 
 /// S-NEW-05: options controlling how the provenance JSON is rendered,
-/// including opt-in value redaction (CWE-532/CWE-200).
+/// including value redaction (CWE-532/CWE-200).
 pub const ProvenanceFormatOptions = struct {
-    /// When true, mask the value of keys judged sensitive. Defaults to true,
-    /// since the entry point `printJsonRedacted` is redaction-by-name. The
-    /// legacy `printJson` explicitly passes `.redact = false` to preserve its
-    /// historical verbatim behavior. (Note: this differs from
-    /// `diff.DiffFormatOptions.redact`, which defaults to false because its
-    /// entry point `formatDiff` is the verbatim one.)
+    /// When true, mask the value of keys judged sensitive.
     redact: bool = true,
     /// Explicit list of sensitive key names (case-insensitive exact match).
     /// When null, the built-in heuristic is used: keys containing
@@ -535,10 +529,10 @@ test "provenance: printJson escapes control characters (GAP-0024)" {
 }
 
 // ---------------------------------------------------------------------------
-// S-NEW-05: opt-in value redaction for provenance reports (CWE-532/CWE-200)
+// S-NEW-05: value redaction for provenance reports (CWE-532/CWE-200)
 // ---------------------------------------------------------------------------
 
-test "S-NEW-05: printJson (default) emits values verbatim" {
+test "S-NEW-05: printJson masks sensitive values" {
     var tracker = ProvenanceTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
@@ -549,8 +543,11 @@ test "S-NEW-05: printJson (default) emits values verbatim" {
     try tracker.printJson(&writer);
     const output = writer.buffered();
 
-    // Default unchanged: secret present.
-    try std.testing.expect(std.mem.indexOf(u8, output, "hunter2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "hunter2") == null);
+
+    writer.end = 0;
+    try tracker.printJsonRedacted(&writer, .{ .redact = false });
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "hunter2") != null);
 }
 
 test "S-NEW-05: printJsonRedacted masks sensitive values" {

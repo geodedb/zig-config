@@ -48,7 +48,8 @@ pub const ExpandOptions = struct {
     strict: bool = false,
     /// Default value for undefined variables (when not strict)
     undefined_value: []const u8 = "",
-    /// Whether to expand nested variables
+    /// Whether to expand variables in default and alternate values. The values
+    /// of variables are always taken as they are.
     recursive: bool = true,
     /// Maximum recursion depth (to prevent infinite loops)
     max_depth: u8 = 10,
@@ -122,16 +123,15 @@ fn expandRecursive(input: []const u8, allocator: Allocator, options: ExpandOptio
                 };
 
                 const var_expr = input[start..end];
-                const expanded_value = try expandVariable(var_expr, allocator, options);
-                defer allocator.free(expanded_value);
-
-                // Recursive expansion if enabled
-                if (options.recursive and mem.indexOf(u8, expanded_value, "$") != null) {
-                    const recursed = try expandRecursive(expanded_value, allocator, options, depth + 1);
-                    defer allocator.free(recursed);
-                    try result.appendSlice(allocator, recursed);
-                } else {
-                    try result.appendSlice(allocator, expanded_value);
+                switch (try expandVariable(var_expr, options)) {
+                    .value => |value| try result.appendSlice(allocator, value),
+                    .word => |word| if (options.recursive and mem.indexOf(u8, word, "$") != null) {
+                        const recursed = try expandRecursive(word, allocator, options, depth + 1);
+                        defer allocator.free(recursed);
+                        try result.appendSlice(allocator, recursed);
+                    } else {
+                        try result.appendSlice(allocator, word);
+                    },
                 }
 
                 i = end + 1;
@@ -145,7 +145,7 @@ fn expandRecursive(input: []const u8, allocator: Allocator, options: ExpandOptio
                 }
 
                 const var_name = input[start..end];
-                const value = getEnvValue(var_name, options);
+                const value = try getEnvValue(var_name, options);
                 try result.appendSlice(allocator, value);
                 i = end;
                 literal_start = i;
@@ -203,58 +203,45 @@ fn isVarChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
+/// What an expression stands for
+const Expansion = union(enum) {
+    /// The value of a variable, which is not expanded again: it may contain
+    /// anything.
+    value: []const u8,
+    /// A default or alternate value from the input
+    word: []const u8,
+};
+
 /// Expand a variable expression (handles modifiers)
-fn expandVariable(expr: []const u8, allocator: Allocator, options: ExpandOptions) ExpandError![]u8 {
-    // Check for modifiers
-    if (mem.indexOf(u8, expr, ":-")) |idx| {
+fn expandVariable(expr: []const u8, options: ExpandOptions) ExpandError!Expansion {
+    var name_len: usize = 0;
+    while (name_len < expr.len and isVarChar(expr[name_len])) name_len += 1;
+    const name = expr[0..name_len];
+    const modifier = expr[name_len..];
+
+    if (mem.startsWith(u8, modifier, ":-")) {
         // ${VAR:-default} - use default if unset or empty
-        const var_name = expr[0..idx];
-        const default_value = expr[idx + 2 ..];
-
-        if (lookupEnv(var_name, options)) |value| {
-            if (value.len > 0) {
-                return allocator.dupe(u8, value) catch return ExpandError.OutOfMemory;
-            }
+        if (lookupEnv(name, options)) |value| {
+            if (value.len > 0) return .{ .value = value };
         }
-        return allocator.dupe(u8, default_value) catch return ExpandError.OutOfMemory;
-    } else if (mem.indexOf(u8, expr, ":+")) |idx| {
+        return .{ .word = modifier[2..] };
+    } else if (mem.startsWith(u8, modifier, ":+")) {
         // ${VAR:+alternate} - use alternate if set and non-empty
-        const var_name = expr[0..idx];
-        const alternate_value = expr[idx + 2 ..];
-
-        if (lookupEnv(var_name, options)) |value| {
-            if (value.len > 0) {
-                return allocator.dupe(u8, alternate_value) catch return ExpandError.OutOfMemory;
-            }
+        if (lookupEnv(name, options)) |value| {
+            if (value.len > 0) return .{ .word = modifier[2..] };
         }
-        return allocator.dupe(u8, "") catch return ExpandError.OutOfMemory;
-    } else if (mem.indexOf(u8, expr, "-")) |idx| {
+        return .{ .value = "" };
+    } else if (mem.startsWith(u8, modifier, "-")) {
         // ${VAR-default} - use default if unset (empty is ok)
-        const var_name = expr[0..idx];
-        const default_value = expr[idx + 1 ..];
-
-        if (lookupEnv(var_name, options)) |value| {
-            return allocator.dupe(u8, value) catch return ExpandError.OutOfMemory;
-        }
-        return allocator.dupe(u8, default_value) catch return ExpandError.OutOfMemory;
-    } else if (mem.indexOf(u8, expr, "+")) |idx| {
+        if (lookupEnv(name, options)) |value| return .{ .value = value };
+        return .{ .word = modifier[1..] };
+    } else if (mem.startsWith(u8, modifier, "+")) {
         // ${VAR+alternate} - use alternate if set (even if empty)
-        const var_name = expr[0..idx];
-        const alternate_value = expr[idx + 1 ..];
-
-        if (lookupEnv(var_name, options)) |_| {
-            return allocator.dupe(u8, alternate_value) catch return ExpandError.OutOfMemory;
-        }
-        return allocator.dupe(u8, "") catch return ExpandError.OutOfMemory;
-    } else {
-        // Simple ${VAR}
-        const value = getEnvValue(expr, options);
-        // S-NEW-04: a blocked var is treated as undefined under strict mode.
-        if (options.strict and lookupEnv(expr, options) == null) {
-            return ExpandError.UndefinedVariable;
-        }
-        return allocator.dupe(u8, value) catch return ExpandError.OutOfMemory;
+        if (lookupEnv(name, options) != null) return .{ .word = modifier[1..] };
+        return .{ .value = "" };
     }
+    // Simple ${VAR}
+    return .{ .value = try getEnvValue(expr, options) };
 }
 
 /// S-NEW-04: gated environment lookup. Returns `null` (treated as "unset")
@@ -319,9 +306,10 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 }
 
 /// Get environment variable value with fallback. Honors the S-NEW-04
-/// allow/deny policy via `lookupEnv`.
-fn getEnvValue(name: []const u8, options: ExpandOptions) []const u8 {
-    return lookupEnv(name, options) orelse options.undefined_value;
+/// allow/deny policy via `lookupEnv`; a blocked variable is undefined.
+fn getEnvValue(name: []const u8, options: ExpandOptions) ExpandError![]const u8 {
+    if (lookupEnv(name, options)) |value| return value;
+    return if (options.strict) ExpandError.UndefinedVariable else options.undefined_value;
 }
 
 /// Expand environment variables in all string fields of a struct
@@ -624,4 +612,39 @@ test "S-NEW-04: expandStruct honors denied_vars" {
     try expandStruct(S, &s, std.testing.allocator, .{ .denied_vars = &.{"PATH"} });
     defer std.testing.allocator.free(s.value);
     try std.testing.expectEqualStrings("p=", s.value);
+}
+
+test "values of variables are taken as they are" {
+    // `_` is set by the shell that runs the tests; PATH is always there.
+    const allocator = std.testing.allocator;
+    var environ_with_dollar = std.Io.Threaded.global_single_threaded.environ;
+    const entry: [:0]const u8 = "ZIGCONFIG_TEST_SECRET=a$$b${PATH}$HOME";
+    var block = [_:null]?[*:0]const u8{entry.ptr};
+    std.Io.Threaded.global_single_threaded.environ.process_environ = .{ .block = .{ .slice = &block } };
+    defer std.Io.Threaded.global_single_threaded.environ = environ_with_dollar;
+    _ = &environ_with_dollar;
+
+    for ([_][]const u8{ "${ZIGCONFIG_TEST_SECRET}", "$ZIGCONFIG_TEST_SECRET", "${ZIGCONFIG_TEST_SECRET:-x}", "${UNSET:-${ZIGCONFIG_TEST_SECRET}}" }) |input| {
+        const value = try expand(input, allocator);
+        defer allocator.free(value);
+        try std.testing.expectEqualStrings("a$$b${PATH}$HOME", value);
+    }
+}
+
+test "defaults and alternatives are expanded" {
+    const allocator = std.testing.allocator;
+    const path = environ.getenv("PATH") orelse return error.SkipZigTest;
+    for ([_][]const u8{ "${UNSET_1:-${UNSET_2:-$PATH}}", "${PATH:+${PATH:-x}}", "${UNSET_1-$PATH}" }) |input| {
+        const value = try expand(input, allocator);
+        defer allocator.free(value);
+        try std.testing.expectEqualStrings(path, value);
+    }
+}
+
+test "strict covers every form" {
+    for ([_][]const u8{ "$ZIGCONFIG_UNSET", "${ZIGCONFIG_UNSET}", "${ZIGCONFIG_UNSET:-$ZIGCONFIG_UNSET}" }) |input| {
+        try std.testing.expectError(ExpandError.UndefinedVariable, expandWithOptions(input, std.testing.allocator, .{ .strict = true }));
+    }
+    // A blocked variable is undefined.
+    try std.testing.expectError(ExpandError.UndefinedVariable, expandWithOptions("$PATH", std.testing.allocator, .{ .strict = true, .denied_vars = &.{"PATH"} }));
 }

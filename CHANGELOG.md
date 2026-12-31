@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Etcd` and `Consul` return what went wrong (`Timeout`, `ConnectionFailed`, `Unauthorized`, `ResponseTooLarge`, `OutOfMemory`) instead of `RequestFailed`, `InvalidResponse` for responses that cannot be decoded instead of null or fewer entries, and `KeyNotFound` when Consul has no key with a prefix. `Etcd.get` returns an empty value as such, not as null, and `Etcd.init` needs an endpoint (SONNY-8461).
 - A version in a secret reference selects that version of a Vault secret; it must be a number. For other providers, which have no versions, it is `InvalidConfiguration`. Before, versions were ignored (SONNY-8461).
 - The error output of a provider command is logged at debug level (SONNY-8461).
+- `formatDiff`, `formatDiffWithOptions` and `ProvenanceTracker.printJson` mask the values of sensitive keys; `.redact = false` prints them (SONNY-8461).
+- Expansion takes the values of variables as they are and expands only default and alternate values; `strict` also applies to `$VAR` (SONNY-8461).
+- `\n`, `\r`, `\t`, `\b`, `\f`, `\"`, `\\`, `\$` and `\uXXXX` in double-quoted values of `.env` files stand for the characters; `parseDotenvContent` marks such values as `escaped`, and `EnvEntry.dupeValue` resolves them (SONNY-8461).
+- Written TOML leaves out fields that are null, and `serialize` returns `UnsupportedValue` for lists in `.env` output (SONNY-8461).
 - `loadDotenv` and `loadAndApplyDotenv` return an error for a file that exists but cannot be read, and `PathTraversalDetected` for a path with `..` (SONNY-8461).
 - `Loader`: a path with `..` gives `PathTraversalDetected` instead of `FileNotFound` (SONNY-8461).
 - `parseBool` accepts any case and returns `InvalidValue` for everything that is not a boolean (SONNY-8461).
@@ -42,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Etcd` and `Consul` ask for uncompressed responses and refuse others (SONNY-8461).
 - `timeout_ms` of `Etcd` and `Consul` also covers connecting (on Linux) and the TLS handshake, and a timeout is reported as `Timeout` in all build modes (SONNY-8461).
 - Provider commands end in time also when they write too much or close their output, and relative directories in `PATH` are skipped (SONNY-8461).
+- `matchPattern` handles escapes in classes, quantifiers followed by the same characters, runs of more than 100 characters, and anchors inside a pattern (SONNY-8461).
+- `.properties`: a value may end in an escaped backslash, the last line may be continued, keys may contain escaped separators, a key without a separator has an empty value, and `\u` escapes may form surrogate pairs (SONNY-8461).
+- `parseFile` and `parseContent`: quoted values of YAML are always strings, dates and times of TOML keep their offset and fraction, keys of YAML that are numbers or booleans are kept, JSON has a limit of 128 levels, and a lack of memory is not reported as `ParseError` (SONNY-8461).
+- `serialize`: every string reads back the same from YAML, TOML and `.env`; lists are written to YAML and TOML; structs can be nested in TOML and `.env` output (SONNY-8461).
 - Repeated variables in `.env` files and failed allocations while they are read no longer leak memory (SONNY-8461).
 - `Loader` limits the nesting of values to 128 levels in all formats (SONNY-8461).
 

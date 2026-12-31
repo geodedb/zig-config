@@ -13,52 +13,36 @@ const crypto = std.crypto;
 const secret = @import("secret.zig");
 const createFileNoFollow = secret.createFileNoFollow;
 
-/// MED-2: Escape mode for writeEscapedString. Each serialization format
-/// requires different escape rules:
-/// - json: Full RFC 8259 (\\, ", \n, \r, \t, \b, \f, \uXXXX for control chars)
-/// - yaml: Minimal (\\, ", \n)
-/// - toml: Extended (\\, ", \n, \t)
-/// - env:  Bare minimum (\\, ")
-const EscapeMode = enum { json, yaml, toml, env };
-
-/// MED-2: Write a string with format-appropriate escaping.
-/// Shared helper that replaces duplicated escape switch statements in
-/// JSON, YAML, TOML, and ENV serializers.
-fn writeEscapedString(writer: anytype, value: []const u8, mode: EscapeMode) !void {
+/// MED-2: Write a string with the escapes that JSON, YAML, TOML and quoted
+/// values in `.env` files have in common.
+fn writeEscapedString(writer: anytype, value: []const u8) !void {
     for (value) |c| {
         switch (c) {
             '"' => try writer.writeAll("\\\""),
             '\\' => try writer.writeAll("\\\\"),
-            '\n' => switch (mode) {
-                .env => try writer.writeByte(c),
-                else => try writer.writeAll("\\n"),
-            },
-            '\r' => switch (mode) {
-                .json => try writer.writeAll("\\r"),
-                else => try writer.writeByte(c),
-            },
-            '\t' => switch (mode) {
-                .json, .toml => try writer.writeAll("\\t"),
-                else => try writer.writeByte(c),
-            },
-            0x08 => switch (mode) {
-                .json => try writer.writeAll("\\b"),
-                else => try writer.writeByte(c),
-            },
-            0x0C => switch (mode) {
-                .json => try writer.writeAll("\\f"),
-                else => try writer.writeByte(c),
-            },
-            else => {
-                // ADV-04: JSON escapes remaining control chars < 0x20 as \uXXXX (RFC 8259 section 7)
-                if (mode == .json and c < 0x20) {
-                    try writer.print("\\u{X:0>4}", .{c});
-                } else {
-                    try writer.writeByte(c);
-                }
-            },
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            8 => try writer.writeAll("\\b"),
+            12 => try writer.writeAll("\\f"),
+            // ADV-04: remaining control chars as \uXXXX (RFC 8259 section 7)
+            0...7, 11, 14...31, 127 => try writer.print("\\u{X:0>4}", .{c}),
+            else => try writer.writeByte(c),
         }
     }
+}
+
+fn writeQuoted(writer: anytype, value: []const u8) !void {
+    try writer.writeByte('"');
+    try writeEscapedString(writer, value);
+    try writer.writeByte('"');
+}
+
+/// With a decimal point also for whole numbers: otherwise large ones do not
+/// fit the integers of the formats.
+fn writeFloat(writer: anytype, value: anytype) !void {
+    try writer.print("{d}", .{value});
+    if (@trunc(value) == value) try writer.writeAll(".0");
 }
 
 /// Output format for serialization
@@ -82,7 +66,8 @@ pub const SerializeOptions = struct {
     indent: []const u8 = "  ",
 };
 
-/// Serialize a struct to a string
+/// Serialize a struct to a string. Returns `UnsupportedValue` for what the
+/// format cannot express, such as lists in `.env` files.
 pub fn serialize(comptime T: type, value: T, allocator: Allocator, options: SerializeOptions) ![]u8 {
     return switch (options.format) {
         .json => serializeJson(T, value, allocator, false),
@@ -161,9 +146,7 @@ fn writeJsonValue(comptime T: type, value: T, writer: anytype, depth: usize, pre
         .pointer => |ptr| {
             if (ptr.size == .slice and ptr.child == u8) {
                 // MED-2: Use shared escape helper (JSON mode, RFC 8259)
-                try writer.writeByte('"');
-                try writeEscapedString(writer, value, .json);
-                try writer.writeByte('"');
+                try writeQuoted(writer, value);
             } else if (ptr.size == .slice) {
                 // Array
                 try writer.writeByte('[');
@@ -243,7 +226,22 @@ fn writeYamlValue(comptime T: type, value: T, writer: anytype, depth: usize, opt
     }
 }
 
-/// Write a YAML scalar value
+/// Whether a string needs no quotes in YAML. This is decided by what is known
+/// to be harmless, as there are too many exceptions.
+fn isPlainYaml(value: []const u8) bool {
+    if (value.len == 0 or !(std.ascii.isAlphabetic(value[0]) or value[0] == '_' or value[0] == '/')) return false;
+    if (value[value.len - 1] == ' ') return false;
+    for (value) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_', '-', '.', '/', '@', '+', ' ' => {},
+        else => return false,
+    };
+    for ([_][]const u8{ "null", "true", "false", "yes", "no", "on", "off", "y", "n" }) |word| {
+        if (std.ascii.eqlIgnoreCase(value, word)) return false;
+    }
+    return true;
+}
+
+/// Write a YAML scalar value, or lists and the structs in them on one line
 fn writeYamlScalar(comptime T: type, value: T, writer: anytype) !void {
     const info = @typeInfo(T);
 
@@ -262,30 +260,37 @@ fn writeYamlScalar(comptime T: type, value: T, writer: anytype) !void {
             try writer.print("{d}", .{value});
         },
         .float => {
-            try writer.print("{d}", .{value});
+            if (std.math.isNan(value)) {
+                try writer.writeAll(".nan");
+            } else if (std.math.isInf(value)) {
+                try writer.writeAll(if (value > 0) ".inf" else "-.inf");
+            } else {
+                try writeFloat(writer, value);
+            }
         },
         .pointer => |ptr| {
             if (ptr.size == .slice and ptr.child == u8) {
-                // Check if we need quotes
-                const needs_quotes = value.len == 0 or
-                    mem.indexOf(u8, value, ":") != null or
-                    mem.indexOf(u8, value, "#") != null or
-                    mem.indexOf(u8, value, "\n") != null or
-                    value[0] == ' ' or
-                    value[value.len - 1] == ' ';
-
-                if (needs_quotes) {
-                    // MED-2: Use shared escape helper (YAML mode)
-                    try writer.writeByte('"');
-                    try writeEscapedString(writer, value, .yaml);
-                    try writer.writeByte('"');
-                } else {
-                    try writer.writeAll(value);
+                if (isPlainYaml(value)) try writer.writeAll(value) else try writeQuoted(writer, value);
+            } else if (ptr.size == .slice) {
+                try writer.writeByte('[');
+                for (value, 0..) |item, i| {
+                    if (i > 0) try writer.writeAll(", ");
+                    try writeYamlScalar(ptr.child, item, writer);
                 }
+                try writer.writeByte(']');
             }
         },
+        .@"struct" => |struct_info| {
+            try writer.writeByte('{');
+            inline for (struct_info.fields, 0..) |field, i| {
+                if (i > 0) try writer.writeAll(", ");
+                try writer.print("{s}: ", .{field.name});
+                try writeYamlScalar(field.type, @field(value, field.name), writer);
+            }
+            try writer.writeByte('}');
+        },
         .@"enum" => {
-            try writer.writeAll(@tagName(value));
+            try writeYamlScalar([]const u8, @tagName(value), writer);
         },
         else => {
             try writer.writeAll("null");
@@ -305,7 +310,7 @@ fn serializeToml(comptime T: type, value: T, allocator: Allocator, _: SerializeO
 }
 
 /// Write a TOML value
-fn writeTomlValue(comptime T: type, value: T, writer: anytype, section: []const u8) !void {
+fn writeTomlValue(comptime T: type, value: T, writer: anytype, comptime section: []const u8) !void {
     const info = @typeInfo(T);
 
     if (info != .@"struct") return;
@@ -313,7 +318,9 @@ fn writeTomlValue(comptime T: type, value: T, writer: anytype, section: []const 
     // First pass: write simple values
     inline for (info.@"struct".fields) |field| {
         const field_info = @typeInfo(field.type);
-        if (field_info != .@"struct") {
+        // TOML has no null: the key is left out.
+        const is_null = field_info == .optional and @field(value, field.name) == null;
+        if (field_info != .@"struct" and !is_null) {
             try writer.print("{s} = ", .{field.name});
             try writeTomlScalar(field.type, @field(value, field.name), writer);
             try writer.writeByte('\n');
@@ -339,18 +346,13 @@ fn writeTomlValue(comptime T: type, value: T, writer: anytype, section: []const 
     }
 }
 
-/// Write a TOML scalar value
+/// Write a TOML scalar value, an array, or a struct as an inline table
 fn writeTomlScalar(comptime T: type, value: T, writer: anytype) !void {
     const info = @typeInfo(T);
 
     switch (info) {
         .optional => {
-            if (value) |v| {
-                try writeTomlScalar(info.optional.child, v, writer);
-            } else {
-                // TOML doesn't have null, so we skip or use empty string
-                try writer.writeAll("\"\"");
-            }
+            try writeTomlScalar(info.optional.child, value orelse return error.UnsupportedValue, writer);
         },
         .bool => {
             try writer.writeAll(if (value) "true" else "false");
@@ -359,22 +361,44 @@ fn writeTomlScalar(comptime T: type, value: T, writer: anytype) !void {
             try writer.print("{d}", .{value});
         },
         .float => {
-            try writer.print("{d}", .{value});
+            if (std.math.isNan(value)) {
+                try writer.writeAll("nan");
+            } else if (std.math.isInf(value)) {
+                try writer.writeAll(if (value > 0) "inf" else "-inf");
+            } else {
+                try writeFloat(writer, value);
+            }
         },
         .pointer => |ptr| {
             if (ptr.size == .slice and ptr.child == u8) {
-                // MED-2: Use shared escape helper (TOML mode)
-                try writer.writeByte('"');
-                try writeEscapedString(writer, value, .toml);
-                try writer.writeByte('"');
+                try writeQuoted(writer, value);
+            } else if (ptr.size == .slice) {
+                try writer.writeByte('[');
+                for (value, 0..) |item, i| {
+                    if (i > 0) try writer.writeAll(", ");
+                    try writeTomlScalar(ptr.child, item, writer);
+                }
+                try writer.writeByte(']');
+            } else return error.UnsupportedValue;
+        },
+        .@"struct" => |struct_info| {
+            try writer.writeByte('{');
+            var first = true;
+            inline for (struct_info.fields) |field| {
+                const field_value = @field(value, field.name);
+                if (@typeInfo(field.type) != .optional or field_value != null) {
+                    try writer.writeAll(if (first) " " else ", ");
+                    first = false;
+                    try writer.print("{s} = ", .{field.name});
+                    try writeTomlScalar(field.type, field_value, writer);
+                }
             }
+            try writer.writeAll(" }");
         },
         .@"enum" => {
-            try writer.print("\"{s}\"", .{@tagName(value)});
+            try writeQuoted(writer, @tagName(value));
         },
-        else => {
-            try writer.writeAll("\"\"");
-        },
+        else => return error.UnsupportedValue,
     }
 }
 
@@ -384,13 +408,13 @@ fn serializeEnv(comptime T: type, value: T, allocator: Allocator, options: Seria
     errdefer aw.deinit();
 
     const writer = &aw.writer;
-    try writeEnvValue(T, value, writer, options.env_prefix);
+    try writeEnvValue(T, value, writer, "", options.env_prefix);
 
     return try aw.toOwnedSlice();
 }
 
 /// Write environment variables
-fn writeEnvValue(comptime T: type, value: T, writer: anytype, prefix: []const u8) !void {
+fn writeEnvValue(comptime T: type, value: T, writer: anytype, comptime nested: []const u8, prefix: []const u8) !void {
     const info = @typeInfo(T);
 
     if (info != .@"struct") return;
@@ -401,13 +425,11 @@ fn writeEnvValue(comptime T: type, value: T, writer: anytype, prefix: []const u8
 
         if (field_info == .@"struct") {
             // Nested struct: add field name to prefix
-            var new_prefix_buf: [256]u8 = undefined;
-            const new_prefix = std.fmt.bufPrint(&new_prefix_buf, "{s}{s}_", .{ prefix, toUpperCase(field.name) }) catch continue;
-            try writeEnvValue(field.type, field_value, writer, new_prefix);
+            try writeEnvValue(field.type, field_value, writer, nested ++ comptime toUpperCase(field.name) ++ "_", prefix);
         } else {
             // Simple value
             try writer.writeAll(prefix);
-            try writer.writeAll(toUpperCase(field.name));
+            try writer.writeAll(nested ++ comptime toUpperCase(field.name));
             try writer.writeByte('=');
             try writeEnvScalar(field.type, field_value, writer);
             try writer.writeByte('\n');
@@ -449,26 +471,22 @@ fn writeEnvScalar(comptime T: type, value: T, writer: anytype) !void {
         },
         .pointer => |ptr| {
             if (ptr.size == .slice and ptr.child == u8) {
-                // Quote if contains spaces or special chars
-                const needs_quotes = mem.indexOf(u8, value, " ") != null or
-                    mem.indexOf(u8, value, "\"") != null or
-                    mem.indexOf(u8, value, "'") != null;
-
-                if (needs_quotes) {
-                    // MED-2: Use shared escape helper (ENV mode)
-                    try writer.writeByte('"');
-                    try writeEscapedString(writer, value, .env);
-                    try writer.writeByte('"');
-                } else {
-                    try writer.writeAll(value);
-                }
-            }
+                if (isPlainEnv(value)) try writer.writeAll(value) else try writeQuoted(writer, value);
+            } else return error.UnsupportedValue;
         },
         .@"enum" => {
             try writer.writeAll(@tagName(value));
         },
-        else => {},
+        else => return error.UnsupportedValue,
     }
+}
+
+fn isPlainEnv(value: []const u8) bool {
+    for (value) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_', '-', '.', '/', ':', '@', '%', '+', ',' => {},
+        else => return false,
+    };
+    return true;
 }
 
 /// Write a config struct to a file

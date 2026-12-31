@@ -489,6 +489,8 @@ fn handleQuantifier(pattern: []const u8, pos: usize) ?QuantifierResult {
 /// - \d (digit)
 /// - \w (word char)
 /// - \s (whitespace)
+/// Escapes also work in classes. Groups, alternatives and counts are not
+/// supported: `(`, `|` and `{` stand for themselves.
 ///
 /// Security: Uses bounded iterations to prevent ReDoS attacks (CWE-1333).
 /// Maximum iterations: 10000 (configurable via matchPatternBounded)
@@ -516,12 +518,12 @@ fn matchPatternImpl(pattern: []const u8, input: []const u8, pat_idx: usize, inpu
 
         // Handle anchors
         if (pattern[pi] == '$') {
-            if (pi + 1 == pattern.len) return ii == input.len;
+            if (ii != input.len) return false;
             pi += 1;
             continue;
         }
         if (pattern[pi] == '^') {
-            if (pi == 0 and ii != 0) return false;
+            if (ii != 0) return false;
             pi += 1;
             continue;
         }
@@ -534,8 +536,8 @@ fn matchPatternImpl(pattern: []const u8, input: []const u8, pat_idx: usize, inpu
         if (handleQuantifier(pattern, after_atom)) |q| {
             const after_q = after_atom + q.advance;
             switch (q.quantifier) {
-                .plus => return applyPlus(pattern, input, atom, after_q, ii, max_iterations, iterations),
-                .star => return applyStar(pattern, input, atom, after_q, &ii, max_iterations, iterations),
+                .plus => return applyRepeat(pattern, input, atom, 1, after_q, ii, max_iterations, iterations),
+                .star => return applyRepeat(pattern, input, atom, 0, after_q, ii, max_iterations, iterations),
                 .question => return applyQuestion(pattern, input, atom, after_q, ii, max_iterations, iterations),
             }
         }
@@ -571,30 +573,18 @@ fn parseAtom(pattern: []const u8, pi: usize) ?CharMatchResult {
     return CharMatchResult{ .advance = 1, .context = .{ .literal = pattern[pi] } };
 }
 
-/// Apply the `+` (one or more) quantifier: greedy match then try continuation.
-fn applyPlus(pattern: []const u8, input: []const u8, atom: CharMatchResult, after_q: usize, input_idx: usize, max_iterations: usize, iterations: *usize) bool {
-    var ii = input_idx;
-    // Must match at least once
-    if (ii >= input.len or !atom.matcher(input[ii])) return false;
-    ii += 1;
-    // Greedy match more
-    while (ii < input.len and atom.matcher(input[ii])) {
-        ii += 1;
-    }
-    return matchPatternImpl(pattern, input, after_q, ii, max_iterations, iterations);
-}
-
-/// Apply the `*` (zero or more) quantifier: try zero first, then greedy with bounded backtracking.
-fn applyStar(pattern: []const u8, input: []const u8, atom: CharMatchResult, after_q: usize, ii: *usize, max_iterations: usize, iterations: *usize) bool {
-    // Try zero matches first
-    if (matchPatternImpl(pattern, input, after_q, ii.*, max_iterations, iterations)) return true;
-    // Try more with bounded backtracking
-    var backtrack_count: usize = 0;
-    const max_backtrack: usize = 100;
-    while (ii.* < input.len and atom.matcher(input[ii.*]) and backtrack_count < max_backtrack) {
-        ii.* += 1;
-        backtrack_count += 1;
-        if (matchPatternImpl(pattern, input, after_q, ii.*, max_iterations, iterations)) return true;
+/// Apply the `+` (min_count 1) or `*` (min_count 0) quantifier: take as much
+/// as possible, then give back one character at a time.
+fn applyRepeat(pattern: []const u8, input: []const u8, atom: CharMatchResult, min_count: usize, after_q: usize, start: usize, max_iterations: usize, iterations: *usize) bool {
+    var end = start;
+    while (end < input.len and atom.matcher(input[end])) end += 1;
+    // Security: long runs count towards the limit, too (CWE-1333)
+    iterations.* += (end - start) / 256;
+    while (end >= start + min_count) : (end -= 1) {
+        if (matchPatternImpl(pattern, input, after_q, end, max_iterations, iterations)) return true;
+        if (iterations.* > max_iterations or end == 0) return false;
+        // Attempts that fail at the end of the pattern cost something, too.
+        iterations.* += 1;
     }
     return false;
 }
@@ -610,15 +600,19 @@ fn applyQuestion(pattern: []const u8, input: []const u8, atom: CharMatchResult, 
     return false;
 }
 
+/// Index of the `]` that ends the class at the start of `pattern`. A `]` that
+/// is escaped or the first character of the class belongs to it.
 fn findClassEnd(pattern: []const u8) ?usize {
     if (pattern.len == 0 or pattern[0] != '[') return null;
 
-    var i: usize = 1;
-    while (i < pattern.len) {
-        if (pattern[i] == ']' and i > 1) {
+    const first: usize = if (pattern.len > 1 and pattern[1] == '^') 2 else 1;
+    var i = first;
+    while (i < pattern.len) : (i += 1) {
+        if (pattern[i] == '\\') {
+            i += 1;
+        } else if (pattern[i] == ']' and i > first) {
             return i;
         }
-        i += 1;
     }
     return null;
 }
@@ -626,20 +620,30 @@ fn findClassEnd(pattern: []const u8) ?usize {
 fn matchCharClass(class: []const u8, char: u8) bool {
     var i: usize = 0;
     while (i < class.len) {
-        // Range a-z
-        if (i + 2 < class.len and class[i + 1] == '-') {
-            if (char >= class[i] and char <= class[i + 2]) {
-                return true;
-            }
-            i += 3;
-            continue;
-        }
-
-        // Single character
-        if (class[i] == char) {
-            return true;
-        }
+        var low = class[i];
         i += 1;
+        if (low == '\\' and i < class.len) {
+            low = class[i];
+            i += 1;
+            switch (low) {
+                'd', 'D', 'w', 'W', 's', 'S' => {
+                    if (matchEscapeChar(low, char)) return true;
+                    continue;
+                },
+                else => {},
+            }
+        }
+        // Range a-z; a `-` at the end stands for itself
+        var high = low;
+        if (i + 1 < class.len and class[i] == '-') {
+            high = class[i + 1];
+            i += 2;
+            if (high == '\\' and i < class.len) {
+                high = class[i];
+                i += 1;
+            }
+        }
+        if (char >= low and char <= high) return true;
     }
     return false;
 }

@@ -121,7 +121,7 @@ pub fn parse(allocator: Allocator, content: []const u8) PropertiesError!Properti
         if (pending_key != null) {
             // Continue previous line - trim leading whitespace
             line = mem.trimStart(u8, line, " \t");
-            const continues = line.len > 0 and line[line.len - 1] == '\\';
+            const continues = isContinued(line);
             const line_content = if (continues) line[0 .. line.len - 1] else line;
 
             try appendUnescaped(allocator, &pending_value, line_content);
@@ -144,36 +144,22 @@ pub fn parse(allocator: Allocator, content: []const u8) PropertiesError!Properti
         if (trimmed[0] == '#' or trimmed[0] == '!') continue;
 
         // Find separator (=, :, or first whitespace)
-        var sep_pos: ?usize = null;
-        var sep_len: usize = 1;
-
-        for (trimmed, 0..) |c, i| {
-            // Skip escaped characters
-            if (i > 0 and trimmed[i - 1] == '\\') continue;
-
-            if (c == '=' or c == ':') {
-                sep_pos = i;
-                break;
-            }
-            if (c == ' ' or c == '\t') {
-                sep_pos = i;
-                // Check if followed by = or :
-                const after_ws = mem.trimStart(u8, trimmed[i..], " \t");
-                if (after_ws.len > 0 and (after_ws[0] == '=' or after_ws[0] == ':')) {
-                    sep_pos = trimmed.len - after_ws.len;
-                    sep_len = trimmed.len - after_ws.len - i + 1;
-                }
-                break;
+        var key_end: usize = 0;
+        while (key_end < trimmed.len) : (key_end += 1) {
+            switch (trimmed[key_end]) {
+                '=', ':', ' ', '\t' => break,
+                '\\' => key_end += 1, // skip the escaped character
+                else => {},
             }
         }
+        key_end = @min(key_end, trimmed.len);
 
-        if (sep_pos) |pos| {
-            const raw_key = mem.trim(u8, trimmed[0..pos], " \t");
-            const raw_value_start = pos + sep_len;
-            const raw_value = if (raw_value_start < trimmed.len)
-                mem.trimStart(u8, trimmed[raw_value_start..], " \t")
-            else
-                "";
+        {
+            const raw_key = trimmed[0..key_end];
+            var raw_value = mem.trimStart(u8, trimmed[key_end..], " \t");
+            if (raw_value.len > 0 and (raw_value[0] == '=' or raw_value[0] == ':')) {
+                raw_value = mem.trimStart(u8, raw_value[1..], " \t");
+            }
 
             // Unescape key
             key_buf.clearRetainingCapacity();
@@ -181,7 +167,7 @@ pub fn parse(allocator: Allocator, content: []const u8) PropertiesError!Properti
             const owned_key = props.arena.allocator().dupe(u8, key_buf.items) catch return PropertiesError.OutOfMemory;
 
             // Check for line continuation
-            const continues = raw_value.len > 0 and raw_value[raw_value.len - 1] == '\\';
+            const continues = isContinued(raw_value);
             const value_content = if (continues) raw_value[0 .. raw_value.len - 1] else raw_value;
 
             if (continues) {
@@ -196,7 +182,29 @@ pub fn parse(allocator: Allocator, content: []const u8) PropertiesError!Properti
         }
     }
 
+    // The last line ended in a backslash.
+    if (pending_key) |key| {
+        const owned_value = props.arena.allocator().dupe(u8, pending_value.items) catch return PropertiesError.OutOfMemory;
+        props.values.put(key, owned_value) catch return PropertiesError.OutOfMemory;
+    }
+
     return props;
+}
+
+/// Whether the line ends in a backslash that is not escaped itself.
+fn isContinued(line: []const u8) bool {
+    const without = mem.trimEnd(u8, line, "\\");
+    return (line.len - without.len) % 2 == 1;
+}
+
+/// The code unit after `\u` at `pos`
+fn parseCodeUnit(input: []const u8, pos: usize) PropertiesError!u16 {
+    if (pos + 6 > input.len) return PropertiesError.InvalidUnicodeEscape;
+    const hex = input[pos + 2 ..][0..4];
+    for (hex) |c| {
+        if (!std.ascii.isHex(c)) return PropertiesError.InvalidUnicodeEscape;
+    }
+    return std.fmt.parseInt(u16, hex, 16) catch return PropertiesError.InvalidUnicodeEscape;
 }
 
 /// Append string with escape sequence processing
@@ -235,17 +243,19 @@ fn appendUnescaped(allocator: Allocator, buf: *std.ArrayListUnmanaged(u8), input
                     i += 2;
                 },
                 'u' => {
-                    // Unicode escape \uXXXX
-                    if (i + 5 < input.len) {
-                        const hex = input[i + 2 .. i + 6];
-                        const codepoint = std.fmt.parseInt(u21, hex, 16) catch return PropertiesError.InvalidUnicodeEscape;
-                        var utf8_buf: [4]u8 = undefined;
-                        const len = std.unicode.utf8Encode(codepoint, &utf8_buf) catch return PropertiesError.InvalidUnicodeEscape;
-                        buf.appendSlice(allocator, utf8_buf[0..len]) catch return PropertiesError.OutOfMemory;
+                    // Unicode escape \uXXXX, two of them for a surrogate pair
+                    var units = [2]u16{ try parseCodeUnit(input, i), 0 };
+                    var codepoint: u21 = units[0];
+                    i += 6;
+                    if (std.unicode.utf16IsHighSurrogate(units[0])) {
+                        if (!mem.startsWith(u8, input[i..], "\\u")) return PropertiesError.InvalidUnicodeEscape;
+                        units[1] = try parseCodeUnit(input, i);
+                        codepoint = std.unicode.utf16DecodeSurrogatePair(&units) catch return PropertiesError.InvalidUnicodeEscape;
                         i += 6;
-                    } else {
-                        return PropertiesError.InvalidUnicodeEscape;
                     }
+                    var utf8_buf: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(codepoint, &utf8_buf) catch return PropertiesError.InvalidUnicodeEscape;
+                    buf.appendSlice(allocator, utf8_buf[0..len]) catch return PropertiesError.OutOfMemory;
                 },
                 else => {
                     // Unknown escape, keep as-is
@@ -417,4 +427,43 @@ test "parse empty value" {
     defer props.deinit();
 
     try std.testing.expectEqualStrings("", props.get("empty").?);
+}
+
+fn expectProperty(want: ?[]const u8, content: []const u8) !void {
+    var props = try parse(std.testing.allocator, content);
+    defer props.deinit();
+    if (want) |w| try std.testing.expectEqualStrings(w, props.get("a") orelse return error.TestUnexpectedResult) else try std.testing.expectEqual(null, props.get("a"));
+}
+
+test "an escaped backslash at the end of a line does not continue it" {
+    var props = try parse(std.testing.allocator, "a=C:\\\\\nb=2\n");
+    defer props.deinit();
+    try std.testing.expectEqualStrings("C:\\", props.get("a").?);
+    try std.testing.expectEqualStrings("2", props.get("b").?);
+    try expectProperty("x\\y", "a=x\\\\\\\n  y\n");
+}
+
+test "the last line may be continued" {
+    try expectProperty("x", "a=x\\");
+}
+
+test "separators after an escaped backslash" {
+    var props = try parse(std.testing.allocator, "k\\\\=v\nx\\ y=z\n");
+    defer props.deinit();
+    try std.testing.expectEqualStrings("v", props.get("k\\").?);
+    try std.testing.expectEqualStrings("z", props.get("x y").?);
+    var trailing = try parse(std.testing.allocator, "x\\ = z\n");
+    defer trailing.deinit();
+    try std.testing.expectEqualStrings("z", trailing.get("x ").?);
+}
+
+test "a key without a separator has an empty value" {
+    try expectProperty("", "a\n");
+}
+
+test "surrogate pairs" {
+    try expectProperty("\u{1F600}!", "a=\\uD83D\\uDE00!\n");
+    for ([_][]const u8{ "a=\\uD83D\n", "a=\\uD83Dx\n", "a=\\uDE00\n", "a=\\u+12F\n", "a=\\u12\n" }) |content| {
+        try std.testing.expectError(PropertiesError.InvalidUnicodeEscape, parse(std.testing.allocator, content));
+    }
 }

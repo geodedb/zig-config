@@ -198,3 +198,50 @@ test "registered formats have the same path rules" {
     try registry.register(".custom", decodeNothing);
     try testing.expectError(error.PathTraversalDetected, registry.parseFile(testing.allocator, "../c.custom"));
 }
+
+test "values keep what the file says" {
+    const allocator = testing.allocator;
+    {
+        var value = try config.parseContent(allocator, "a = 2024-01-02T03:04:05+02:00\nb = 2024-01-02T03:04:05.5Z\nc = 2024-01-02\nd = 03:04:05\n", .toml);
+        defer value.deinit();
+        try testing.expectEqualStrings("2024-01-02T03:04:05+02:00", value.getString("a").?);
+        try testing.expectEqualStrings("2024-01-02T03:04:05.5Z", value.getString("b").?);
+        try testing.expectEqualStrings("2024-01-02", value.getString("c").?);
+        try testing.expectEqualStrings("03:04:05", value.getString("d").?);
+    }
+    {
+        var value = try config.parseContent(allocator, "a: \"null\"\nb: '123'\nc: \"true\"\nd: null\n1: x\ntrue: y\n", .yaml);
+        defer value.deinit();
+        try testing.expectEqualStrings("null", value.getString("a").?);
+        try testing.expectEqualStrings("123", value.getString("b").?);
+        try testing.expectEqualStrings("true", value.getString("c").?);
+        try testing.expect(value.getPath("d").?.isNull());
+        try testing.expectEqualStrings("x", value.getString("1").?);
+        try testing.expectEqualStrings("y", value.getString("true").?);
+    }
+}
+
+test "values have a limit on nesting" {
+    const allocator = testing.allocator;
+    const deep = try allocator.alloc(u8, 1 << 19);
+    defer allocator.free(deep);
+    @memset(deep[0 .. deep.len / 2], '[');
+    @memset(deep[deep.len / 2 ..], ']');
+    try testing.expectError(error.ParseError, config.parseContent(allocator, deep, .json));
+    var value = try config.parseContent(allocator, "[" ** 100 ++ "]" ** 100, .json);
+    value.deinit();
+}
+
+fn parseWith(allocator: std.mem.Allocator, content: []const u8, format: config.Format) !void {
+    var value = try config.parseContent(allocator, content, format);
+    value.deinit();
+}
+
+test "a lack of memory is not a parse error" {
+    const allocator = testing.allocator;
+    try testing.checkAllAllocationFailures(allocator, parseWith, .{ "a: [1, x]\nb: {c: d}\n", .yaml });
+    try testing.checkAllAllocationFailures(allocator, parseWith, .{ "a = [1, 2]\n[b]\nc = \"d\"\n", .toml });
+    try testing.checkAllAllocationFailures(allocator, parseWith, .{ "a = 1\n[b]\nc = d\n", .ini });
+    try testing.checkAllAllocationFailures(allocator, parseWith, .{ "a = 1\nb.c = d\n", .properties });
+    try testing.checkAllAllocationFailures(allocator, parseWith, .{ "{\"a\": [1, \"x\"]}", .json });
+}

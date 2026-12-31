@@ -117,7 +117,8 @@ try validate.hostname(server_host);
 
 The `expand` module (`expandEnv` / `expandEnvWithOptions` / `expandStruct`)
 resolves `${VAR}` and `$VAR` references straight from the **process
-environment**, recursively by default.
+environment**. References in default and alternate values are expanded, too; the
+values of variables are not.
 
 > **Warning (CWE-200 / CWE-610): never expand untrusted input.**
 > If you run expansion over a value that an attacker can influence -- a
@@ -162,32 +163,25 @@ allowlist of exactly the names you intend to support. Use `denied_vars` and/or
 
 ## Redacting Diff and Provenance Output (S-NEW-05)
 
-The `diff` and `provenance` modules emit config **values verbatim** by default.
-If a config snapshot or provenance report contains resolved secrets, dumping it
-writes plaintext secrets into logs/CI output (CWE-532 / CWE-200).
-
-Redaction is **opt-in** and backward compatible -- `formatDiff` and
-`printJson` are unchanged. Use the redaction-aware variants when output may
-contain secrets:
+`formatDiff` and `printJson` mask the values of keys that look sensitive, so
+that a config snapshot or provenance report does not write secrets into logs or
+CI output (CWE-532 / CWE-200). The variants with options take an explicit list
+of keys; `.redact = false` prints every value as it is:
 
 ```zig
 // Diff: mask sensitive keys' old/new values.
 const report = try config.formatDiffWithOptions(allocator, result, .{
-    .redact = true,
-    // Optional explicit list; omit to use the default heuristic.
-    // .sensitive_keys = &.{ "db_password", "api_token" },
+    .sensitive_keys = &.{ "db_password", "api_token" },
 });
 defer allocator.free(report);
 
 // Provenance: mask sensitive values while keeping valid JSON.
 try tracker.printJsonRedacted(&writer, .{
-    .redact = true,
-    // .sensitive_keys = &.{ "db_password" },
+    .sensitive_keys = &.{"db_password"},
 });
 ```
 
-When `redact` is enabled and no explicit `sensitive_keys` list is supplied, the
-default heuristic masks any key containing (case-insensitive) `password`,
+Without a `sensitive_keys` list, the default heuristic masks any key containing (case-insensitive) `password`,
 `secret`, `token`, `key`, or `credential`. Masked values are replaced with
 `***REDACTED***`.
 
